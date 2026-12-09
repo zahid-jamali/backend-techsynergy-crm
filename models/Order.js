@@ -98,7 +98,7 @@ const OrderSchema = new Schema(
 
 		status: {
 			type: String,
-			enum: ['Accepted', 'Rejected', 'Pending'],
+			enum: ['Accepted', 'Rejected', 'Pending', 'Returned'],
 			default: 'Pending',
 		},
 		currency: {
@@ -107,6 +107,18 @@ const OrderSchema = new Schema(
 			default: 'PKR',
 		},
 
+		decidedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+		decidedAt: Date,
+		deliveryVersion: { type: Number, default: 0 },
+		reviewReason: { type: String, trim: true, maxlength: 1000 },
+		reviewHistory: [{
+			_id: false,
+			status: { type: String, enum: ['Accepted', 'Rejected', 'Returned'] },
+			reviewer: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+			date: Date,
+			reason: String,
+			purchaseOrderReviewed: Boolean,
+		}],
 		isSOApproved: {
 			type: Boolean,
 			default: false,

@@ -34,6 +34,7 @@ const JournalEntrySchema = new mongoose.Schema(
 			type: String,
 			enum: [
 				'invoice',
+			'invoice_adjustment',
 				'vendor_bill',
 				'payment',
 				'opening',

@@ -1,0 +1,50 @@
+name: Verify backend Docker image
+
+on:
+  push:
+    branches: [release/finance-vps]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Compose and build the backend
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          docker build --tag crm-backend:${GITHUB_SHA} .
+      - name: Test API readiness with disposable MongoDB
+        run: |
+          set -euo pipefail
+          docker network create crm-smoke
+          trap 'docker logs crm-api 2>/dev/null || true; docker rm -f crm-api crm-mongo 2>/dev/null || true; docker network rm crm-smoke' EXIT
+          docker run -d --name crm-mongo --network crm-smoke mongo:8.0 --replSet crm-smoke --bind_ip_all
+          for attempt in $(seq 1 30); do
+            if docker exec crm-mongo mongosh --quiet --eval 'quit(db.adminCommand({ping:1}).ok ? 0 : 1)' >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          docker exec crm-mongo mongosh --quiet --eval 'rs.initiate({_id:"crm-smoke",members:[{_id:0,host:"crm-mongo:27017"}]})'
+          docker run -d --name crm-api --network crm-smoke -p 127.0.0.1:2222:2222 \
+            -e MONGODB_URI=mongodb://crm-mongo:27017/crm_smoke?replicaSet=crm-smoke \
+            -e JWT_SECRET=isolated-ci-smoke-test-only \
+            -e API_CORS_ORIGINS=https://crm-preview.example.invalid -e FBR_ENABLED=false \
+            crm-backend:${GITHUB_SHA}
+          curl -fsS --retry 20 --retry-delay 2 --retry-connrefused http://127.0.0.1:2222/ready
+          curl -fsS http://127.0.0.1:2222/health
+          curl -fsS -D /tmp/allowed-headers -o /dev/null -H 'Origin: https://crm-preview.example.invalid' http://127.0.0.1:2222/api/user/captcha
+          grep -qi '^access-control-allow-origin: https://crm-preview.example.invalid' /tmp/allowed-headers
+          curl -fsS -D /tmp/denied-headers -o /dev/null -H 'Origin: https://unlisted.example.invalid' http://127.0.0.1:2222/api/user/captcha
+          ! grep -qi '^access-control-allow-origin:' /tmp/denied-headers
+      - name: Export the tested Linux amd64 image
+        run: docker save crm-backend:${GITHUB_SHA} | gzip > crm-backend-amd64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crm-backend-amd64
+          path: crm-backend-amd64.tar.gz
+          retention-days: 7

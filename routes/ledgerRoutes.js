@@ -16,6 +16,7 @@ router.get('/ledger/customers/:id', (req, res) => c.partyLedger(req, res, 'custo
 router.get('/ledger/vendors/:id', (req, res) => c.partyLedger(req, res, 'vendor'));
 
 router.get('/ledger/payments', c.listPayments);
+router.get('/ledger/allocatable', c.listAllocatableDocuments);
 router.post('/ledger/payments', c.createPayment);
 router.patch('/ledger/payments/:id/post', c.postPaymentHandler);
 router.patch('/ledger/payments/:id/void', c.voidPaymentHandler);

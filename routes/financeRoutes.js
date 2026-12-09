@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const controller = require('../controllers/financeControllers');
+const { recordVerifiedAdjustment, validateLinkedNote } = require('../controllers/invoiceAdjustmentControllers');
 const { verifyJWT, requireFinance } = require('../lib/middleware');
 
 const guard = [verifyJWT, requireFinance];
@@ -14,6 +15,9 @@ router.get('/invoices/:id', guard, controller.getInvoiceById);
 router.put('/invoices/:id', guard, controller.updateInvoice);
 router.get('/invoices/:id/pdf', guard, controller.downloadInvoicePdf);
 router.post('/invoices/:id/fbr/validate', guard, controller.validateInvoiceWithFbr);
+router.post('/invoices/:id/fbr/reconcile', guard, controller.reconcileFbrInvoice);
+router.post('/invoices/:id/fbr/adjustments', guard, recordVerifiedAdjustment);
+router.post('/invoices/:id/fbr/adjustments/validate', guard, validateLinkedNote);
 router.patch('/invoices/:id/issue', guard, controller.issueInvoice);
 router.patch('/invoices/:id/cancel', guard, controller.cancelInvoice);
 

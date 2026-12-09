@@ -1,26 +1,15 @@
 const mongoose = require("mongoose");
 
+let pendingConnection;
+
 const connectDB = async () => {
-  try {
-    const url = process.env.MONGODB_URI;
+  if (mongoose.connection.readyState === 1) return mongoose.connection;
+  if (!process.env.MONGODB_URI) throw new Error("MONGODB_URI is not defined");
 
-    if (!url) {
-      throw new Error("MONGODB_URI is not defined");
-    }
-
-    if (mongoose.connection.readyState === 1) {
-      return mongoose.connection;
-    }
-
-    const conn = await mongoose.connect(url);
-
-    console.log(`✅ MongoDB connected`);
-
-    return conn.connection;
-  } catch (error) {
-    console.error("❌ MongoDB connection failed:", error.message);
-    throw error;
-  }
+  pendingConnection ??= mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 10000 })
+    .then(({ connection }) => connection)
+    .finally(() => { pendingConnection = undefined; });
+  return pendingConnection;
 };
 
 module.exports = connectDB;

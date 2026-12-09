@@ -4,6 +4,7 @@ const getNextSequence = require('../lib/getNextSequence');
 const fileFromMulter = require('../lib/uploadedFile');
 const { notifyDeliveryCompleted } = require('../lib/notifications');
 const { sendPdf } = require('../lib/pdf/renderPdf');
+const { remainingDeliveryQuantities } = require('../lib/deliveredOrderLines');
 
 const TEXT_FIELDS = [
 	'carrier',
@@ -53,6 +54,7 @@ const applyDetails = (delivery, body = {}) => {
 			.filter((i) => i && String(i.productName || '').trim())
 			.map((i) => ({
 				productName: String(i.productName).trim(),
+				orderLine: i.orderLine,
 				description: String(i.description || '').trim(),
 				uoM: String(i.uoM || 'Units').trim(),
 				orderedQty: Math.max(0, Number(i.orderedQty) || 0),
@@ -79,7 +81,8 @@ const defaultsFromOrder = (order) => {
 			contactName: `${contact.firstName || ''} ${contact.lastName || ''}`.trim(),
 			phone: contact.phone || account.phone || '',
 		},
-		items: (order.products || []).map((p) => ({
+		items: (order.products || []).map((p, orderLine) => ({
+			orderLine,
 			productName: p.productName,
 			description: p.description || '',
 			uoM: 'Units',
@@ -147,42 +150,32 @@ const createDelivery = async (req, res) => {
 			});
 		}
 
-		const existing = await Delivery.findOne({
-			order: orderId,
-			isActive: true,
-		});
-		if (existing) {
-			return res.status(409).json({
-				msg: 'A delivery already exists for this sell order',
-				data: existing,
+		const result = await Delivery.db.transaction(async (session) => {
+			await Order.updateOne({ _id: order._id }, { $inc: { deliveryVersion: 1 } }, { session });
+			const deliveries = await Delivery.find({ order: orderId, isActive: true }).session(session);
+			const open = deliveries.find((delivery) => delivery.status !== 'forwarded_to_finance');
+			if (open) return { msg: 'Complete and forward the current delivery first', data: open };
+			const remaining = remainingDeliveryQuantities(order, deliveries);
+			if (!remaining.some((quantity) => quantity > 0)) return { msg: 'The full approved quantity has already been delivered' };
+			const seq = await getNextSequence('delivery', session);
+			const files = req.files || {};
+			const defaults = defaultsFromOrder(order);
+			defaults.items = defaults.items.map((item, index) => ({
+				...item, orderedQty: remaining[index], deliveredQty: remaining[index],
+			})).filter((item) => item.orderedQty > 0);
+			const delivery = new Delivery({
+				deliveryNumber: `DN-${String(seq).padStart(5, '0')}`, order: orderId,
+				status: status === 'in_transit' ? status : 'draft', dispatchDate: new Date(), ...defaults,
+				deliveryNote: fileFromMulter(files.deliveryNote?.[0]),
+				supportingDocuments: (files.supportingDocuments || []).map(fileFromMulter), createdBy: req.user.id,
 			});
-		}
-
-		const seq = await getNextSequence('delivery');
-		const deliveryNumber = `DN-${String(seq).padStart(5, '0')}`;
-
-		const files = req.files || {};
-		const supporting = (files.supportingDocuments || []).map(fileFromMulter);
-
-		const safeStatus = ['draft', 'in_transit'].includes(status) ? status : 'draft';
-		const delivery = new Delivery({
-			deliveryNumber,
-			order: orderId,
-			status: safeStatus,
-			dispatchDate: new Date(),
-			...defaultsFromOrder(order),
-			deliveryNote: fileFromMulter(files.deliveryNote?.[0]),
-			supportingDocuments: supporting,
-			createdBy: req.user.id,
+			applyDetails(delivery, req.body);
+			await delivery.save({ session });
+			await Order.updateOne({ _id: order._id }, { $set: { fulfillmentStatus: 'in_delivery' } }, { session });
+			return { delivery };
 		});
-		applyDetails(delivery, req.body);
-		await delivery.save();
-
-		if (
-			['ready_for_operations', 'po_created'].includes(order.fulfillmentStatus)
-		) {
-			await Order.updateOne({ _id: order._id }, { fulfillmentStatus: 'in_delivery' });
-		}
+		if (!result.delivery) return res.status(409).json(result);
+		const { delivery } = result;
 
 		const populated = await populateDelivery(Delivery.findById(delivery._id));
 
@@ -243,9 +236,9 @@ const updateDelivery = async (req, res) => {
 		if (!delivery || !delivery.isActive) {
 			return res.status(404).json({ msg: 'Delivery not found' });
 		}
-		if (delivery.status === 'forwarded_to_finance') {
+		if (['delivered', 'forwarded_to_finance'].includes(delivery.status)) {
 			return res.status(400).json({
-				msg: 'This delivery has already been forwarded to finance',
+				msg: 'Signed deliveries cannot be edited',
 			});
 		}
 
@@ -303,8 +296,8 @@ const markDelivered = async (req, res) => {
 			];
 		}
 
-		if (delivery.status === 'forwarded_to_finance') {
-			return res.status(400).json({ msg: 'This delivery has already been forwarded to finance' });
+		if (['delivered', 'forwarded_to_finance'].includes(delivery.status)) {
+			return res.status(400).json({ msg: 'The delivery is already signed' });
 		}
 		applyDetails(delivery, req.body);
 		if (!delivery.deliveryNote?.url) {
@@ -316,13 +309,27 @@ const markDelivered = async (req, res) => {
 			return res.status(400).json({ msg: 'Enter who received the goods before marking as delivered' });
 		}
 
-		delivery.status = 'delivered';
-		delivery.deliveredAt = new Date();
-		await delivery.save();
-
-		await Order.findByIdAndUpdate(delivery.order, {
-			fulfillmentStatus: 'delivered',
+		const result = await Delivery.db.transaction(async (session) => {
+			const order = await Order.findOneAndUpdate(
+				{ _id: delivery.order, isActive: true, isSOApproved: true, status: 'Accepted' },
+				{ $inc: { deliveryVersion: 1 } }, { session, new: true }
+			);
+			if (!order) return 'An approved order is required';
+			const prior = await Delivery.find({
+				order: order._id, _id: { $ne: delivery._id }, isActive: true,
+				status: { $in: ['delivered', 'forwarded_to_finance'] },
+			}).session(session);
+			try {
+				const remaining = remainingDeliveryQuantities(order, [...prior, delivery]);
+				if (remaining.some((quantity) => quantity < 0)) return 'Delivered quantities exceed the remaining approved order quantities';
+			} catch (error) { return error.message; }
+			delivery.status = 'delivered';
+			delivery.deliveredAt = new Date();
+			await delivery.save({ session });
+			await Order.updateOne({ _id: order._id }, { $set: { fulfillmentStatus: 'delivered' } }, { session });
+			return null;
 		});
+		if (result) return res.status(422).json({ msg: result });
 
 		const populated = await populateDelivery(Delivery.findById(delivery._id));
 		await notifyDeliveryCompleted(populated, req.user);
@@ -362,9 +369,12 @@ const forwardToFinance = async (req, res) => {
 		delivery.forwardedBy = req.user.id;
 		await delivery.save();
 
-		await Order.findByIdAndUpdate(delivery.order, {
-			fulfillmentStatus: 'forwarded_to_finance',
-		});
+		const order = await Order.findById(delivery.order);
+		if (order) {
+			const forwarded = await Delivery.find({ order: order._id, isActive: true, status: 'forwarded_to_finance' });
+			const remaining = remainingDeliveryQuantities(order, forwarded);
+			await Order.updateOne({ _id: order._id }, { $set: { fulfillmentStatus: remaining.some((qty) => qty > 0) ? 'ready_for_operations' : 'forwarded_to_finance' } });
+		}
 
 		const populated = await populateDelivery(Delivery.findById(delivery._id));
 		return res.json({

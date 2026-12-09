@@ -1,6 +1,9 @@
 const Invoice = require('../models/Invoice');
 const Delivery = require('../models/Delivery');
 const Order = require('../models/Order');
+const { paidByDocument, invoiceAdjustmentsByDocument } = require('../lib/ledger/allocations');
+const InvoiceAdjustment = require('../models/InvoiceAdjustment');
+const { deliveredOrderLines, remainingDeliveryQuantities } = require('../lib/deliveredOrderLines');
 const Account = require('../models/Account');
 const FbrSubmission = require('../models/FbrSubmission');
 const getNextSequence = require('../lib/getNextSequence');
@@ -21,7 +24,9 @@ const { SALE_TYPES, SCENARIOS, PROVINCES } = require('../lib/fbr/scenarios');
 const {
 	safePostInvoiceIssued,
 	safeReverseInvoiceJournal,
+	invoiceRevenue,
 } = require('../lib/ledger/postingService');
+const { round, quoteTotals, calculateProduct } = require('../lib/quotePricing');
 
 const populateInvoice = (query) =>
 	query
@@ -92,72 +97,57 @@ const termsToDays = (terms = '') => {
 const createInvoiceFromDelivery = async (req, res) => {
 	try {
 		const { deliveryId, customerRefNo, description, termsAndConditions } = req.body;
+		if (!deliveryId) return res.status(400).json({ msg: 'Delivery is required' });
 
-		if (!deliveryId) {
-			return res.status(400).json({ msg: 'Delivery is required' });
-		}
-
-		const delivery = await Delivery.findById(deliveryId).populate({
-			path: 'order',
-			populate: {
-				path: 'finalQuote',
-				populate: [{ path: 'account' }, { path: 'contact' }],
-			},
-		});
-		if (!delivery || !delivery.isActive) {
-			return res.status(404).json({ msg: 'Delivery not found' });
-		}
-		if (delivery.status !== 'forwarded_to_finance') {
-			return res.status(400).json({
-				msg: 'Invoice can only be created after operations forwards the delivery',
+		const result = await Invoice.db.transaction(async (session) => {
+			const delivery = await Delivery.findOneAndUpdate(
+				{ _id: deliveryId, isActive: true, status: 'forwarded_to_finance' },
+				{ $inc: { financeVersion: 1 } },
+				{ session, new: true }
+			).populate({
+				path: 'order',
+				populate: { path: 'finalQuote', populate: [{ path: 'account' }, { path: 'contact' }] },
 			});
-		}
+			if (!delivery) return { http: 409, msg: 'Invoice requires an active delivery forwarded to Finance' };
+			const order = delivery.order;
+			if (!order?.isActive || order.status !== 'Accepted' || !order.isSOApproved) {
+				return { http: 409, msg: 'The delivery must belong to an approved sales order' };
+			}
+			const existing = await Invoice.findOne({ delivery: deliveryId, isActive: true, status: { $ne: 'Cancelled' } }).session(session);
+			if (existing) return { http: 409, msg: 'An invoice already exists for this delivery', data: existing };
 
-		const existing = await Invoice.findOne({
-			delivery: deliveryId,
-			isActive: true,
-			status: { $ne: 'Cancelled' },
-		});
-		if (existing) {
-			return res.status(409).json({
-				msg: 'An invoice already exists for this delivery',
-				data: existing,
+			let products;
+			try {
+				products = deliveredOrderLines(order, delivery);
+			} catch (error) {
+				return { http: 422, msg: error.message };
+			}
+			const seq = await getNextSequence('invoice', session);
+			const documentDate = new Date();
+			const draft = draftFromOrder({ ...order.toObject(), products });
+			const invoice = new Invoice({
+				invoiceNumber: `INV-${documentDate.getFullYear()}-${String(seq).padStart(5, '0')}`,
+				order: order._id,
+				delivery: delivery._id,
+				documentDate,
+				paymentTerms: 'Net 30',
+				dueDate: addDays(documentDate, 30),
+				customerRefNo: customerRefNo || '',
+				description: description || `Supply against sell order ${order.orderNumber || ''}`.trim(),
+				currency: order.currency || 'PKR',
+				termsAndConditions: termsAndConditions || order.invoiceTermsAndConditions || [],
+				...draft,
+				status: 'Draft',
+				createdBy: req.user.id,
 			});
-		}
-
-		const order = delivery.order;
-		const seq = await getNextSequence('invoice');
-		const year = new Date().getFullYear();
-		const invoiceNumber = `INV-${year}-${String(seq).padStart(5, '0')}`;
-		const draft = draftFromOrder(order);
-		const documentDate = new Date();
-
-		const invoice = new Invoice({
-			invoiceNumber,
-			order: order._id,
-			delivery: delivery._id,
-			documentDate,
-			paymentTerms: 'Net 30',
-			dueDate: addDays(documentDate, 30),
-			customerRefNo: customerRefNo || '',
-			description: description || `Supply against sell order ${order.orderNumber || ''}`.trim(),
-			currency: order.currency || 'PKR',
-			termsAndConditions: termsAndConditions || order.invoiceTermsAndConditions || [],
-			buyer: draft.buyer,
-			tax: draft.tax,
-			lines: draft.lines,
-			status: 'Draft',
-			createdBy: req.user.id,
+			recompute(invoice);
+			await invoice.save({ session });
+			return { http: 201, id: invoice._id };
 		});
-		recompute(invoice);
-		await invoice.save();
 
-		const populated = await populateInvoice(Invoice.findById(invoice._id));
-		return res.status(201).json({
-			success: true,
-			msg: 'Draft invoice created — complete the tax details before issuing',
-			data: populated,
-		});
+		if (!result.id) return res.status(result.http).json({ msg: result.msg, data: result.data });
+		const data = await populateInvoice(Invoice.findById(result.id));
+		return res.status(201).json({ success: true, msg: 'Draft invoice created from delivered quantities', data });
 	} catch (error) {
 		console.error('Create Invoice Error:', error);
 		return res.status(500).json({ msg: 'Failed to create invoice' });
@@ -181,8 +171,12 @@ const getInvoices = async (req, res) => {
 			];
 		}
 
-		const invoices = await populateInvoice(Invoice.find(filter).sort({ createdAt: -1 }).limit(500));
-		return res.json({ success: true, data: invoices });
+		const invoices = await populateInvoice(Invoice.find(filter).sort({ createdAt: -1 }).limit(500)).lean();
+		const ids = invoices.filter((invoice) => invoice.status === 'Issued').map((invoice) => invoice._id);
+		const [paid, adjusted] = await Promise.all([paidByDocument('invoice', ids), invoiceAdjustmentsByDocument(ids)]);
+		return res.json({ success: true, data: invoices.map((invoice) => ({ ...invoice,
+			balanceDue: invoice.status === 'Issued' ? Math.max(0, round(invoice.grandTotal + (adjusted.get(String(invoice._id)) || 0) - (paid.get(String(invoice._id)) || 0))) : null,
+		})) });
 	} catch (error) {
 		console.error('Get Invoices Error:', error);
 		return res.status(500).json({ msg: 'Failed to fetch invoices' });
@@ -200,7 +194,14 @@ const getInvoiceById = async (req, res) => {
 			.sort({ createdAt: -1 })
 			.limit(20)
 			.populate('createdBy', 'name');
-		return res.json({ success: true, data: invoice, submissions });
+		const [paid, notes] = await Promise.all([
+			paidByDocument('invoice', [invoice._id]),
+			InvoiceAdjustment.find({ invoice: invoice._id }).sort({ documentDate: -1 }).lean(),
+		]);
+		const adjusted = notes.reduce((total, note) => total + noteSign(note) * note.grandTotal, 0);
+		return res.json({ success: true, data: { ...invoice.toObject(),
+			balanceDue: invoice.status === 'Issued' ? Math.max(0, round(invoice.grandTotal + adjusted - (paid.get(invoice.id) || 0))) : null,
+		}, submissions, adjustments: notes });
 	} catch (error) {
 		console.error('Get Invoice Error:', error);
 		return res.status(500).json({ msg: 'Failed to fetch invoice' });
@@ -227,11 +228,17 @@ const updateInvoice = async (req, res) => {
 		if (!invoice || !invoice.isActive) {
 			return res.status(404).json({ msg: 'Invoice not found' });
 		}
-		if (invoice.status !== 'Draft') {
+		if (invoice.status !== 'Draft' || invoice.issuanceStartedAt) {
 			return res.status(400).json({ msg: 'Only draft invoices can be edited' });
 		}
 
 		const body = req.body || {};
+		if (body.orderVarianceReason !== undefined) {
+			if (typeof body.orderVarianceReason !== 'string' || body.orderVarianceReason.length > 1000) {
+				return res.status(400).json({ msg: 'Order variance reason must be at most 1000 characters' });
+			}
+			invoice.orderVarianceReason = body.orderVarianceReason.trim();
+		}
 
 		['customerRefNo', 'description', 'notes', 'paymentTerms'].forEach((k) => {
 			if (body[k] !== undefined) invoice[k] = body[k];
@@ -341,7 +348,7 @@ const validateInvoiceWithFbr = async (req, res) => {
 		const invoice = await Invoice.findById(req.params.id);
 		if (!invoice || !invoice.isActive) return res.status(404).json({ msg: 'Invoice not found' });
 		if (!fbrConfig.isEnabled()) return res.status(400).json({ msg: 'FBR digital invoicing is disabled' });
-		if (invoice.status !== 'Draft') return res.status(400).json({ msg: 'Only drafts are validated' });
+		if (invoice.status !== 'Draft' || invoice.issuanceStartedAt) return res.status(409).json({ msg: 'Only unlocked drafts are validated' });
 
 		const out = await transmit({
 			mode: 'validate',
@@ -362,15 +369,30 @@ const validateInvoiceWithFbr = async (req, res) => {
 		await invoice.save();
 
 		if (!out.result.ok) return fbrErrorResponse(res, out, 'FBR validation failed');
-		return res.json({ success: true, msg: 'FBR validation passed — ready to issue', fbr: out.result });
+		return res.json({ success: true, msg: 'FBR validation passed â€” ready to issue', fbr: out.result });
 	} catch (error) {
 		console.error('FBR Validate Error:', error);
 		return res.status(500).json({ msg: 'Failed to validate invoice with FBR' });
 	}
 };
 
+const updateOrderInvoicing = async (orderId, session = null) => {
+	const order = await Order.findById(orderId).session(session);
+	if (!order) return;
+	const deliveries = await Delivery.find({ order: orderId, isActive: true, status: { $in: ['delivered', 'forwarded_to_finance'] } }).session(session);
+	const shipped = deliveries.length > 0 && !remainingDeliveryQuantities(order, deliveries).some((quantity) => quantity > 0);
+	if (!shipped) return;
+	const billed = await Invoice.distinct('delivery', { order: orderId, isActive: true, status: 'Issued' }).session(session);
+	if (deliveries.every((delivery) => billed.some((id) => String(id) === String(delivery._id)))) {
+		await Order.updateOne({ _id: orderId }, { $set: { fulfillmentStatus: 'invoiced' } }, { session });
+	}
+};
+
 const issueInvoice = async (req, res) => {
 	try {
+		if (process.env.NODE_ENV === 'production' && (!fbrConfig.isEnabled() || fbrConfig.env() !== 'production')) {
+			return res.status(503).json({ msg: 'Production invoice issuance requires production FBR reporting' });
+		}
 		const invoice = await Invoice.findById(req.params.id);
 		if (!invoice || !invoice.isActive) {
 			return res.status(404).json({ msg: 'Invoice not found' });
@@ -381,16 +403,57 @@ const issueInvoice = async (req, res) => {
 		if (invoice.status === 'Cancelled') {
 			return res.status(400).json({ msg: 'Cancelled invoices cannot be issued' });
 		}
+		if (invoice.issuanceStartedAt) {
+			return res.status(409).json({ msg: 'Issuance already started. Reconcile the FBR submission before retrying.' });
+		}
 		if (!invoice.lines?.length || !(invoice.grandTotal > 0)) {
 			return res.status(400).json({ msg: 'Add line items before issuing the invoice' });
 		}
 
 		recompute(invoice);
+		const order = await Order.findById(invoice.order).select('isActive status isSOApproved grandTotal currency products otherTax');
+		const delivery = await Delivery.findOne({ _id: invoice.delivery, order: invoice.order, isActive: true, status: 'forwarded_to_finance' });
+		if (!delivery || !order?.isActive || order.status !== 'Accepted' || !order.isSOApproved) {
+			return res.status(409).json({ msg: 'Issuance requires an approved order and a delivery forwarded to Finance' });
+		}
+		const duplicates = await Invoice.exists({
+			_id: { $ne: invoice._id }, delivery: delivery._id, isActive: true, status: { $ne: 'Cancelled' },
+		});
+		if (duplicates) return res.status(409).json({ msg: 'Resolve multiple active invoices for this delivery before issuing' });
 
+		let delivered;
+		try {
+			delivered = deliveredOrderLines(order, delivery);
+		} catch (error) {
+			return res.status(422).json({ msg: error.message });
+		}
+		const lineTerms = (lines) => lines.map(({ productName, quantity }) =>
+			JSON.stringify([productName, quantity])
+		).sort();
+		if (JSON.stringify(lineTerms(delivered)) !== JSON.stringify(lineTerms(invoice.lines))) {
+			return res.status(422).json({ msg: 'Invoice products and quantities must match the signed delivery' });
+		}
+		const expected = quoteTotals(delivered.map(({ quantity, listPrice, Tax }) =>
+			calculateProduct({ quantity, listPrice, Tax })
+		), order.otherTax);
+		const prices = (lines, getPrice) => lines.map((line) =>
+			JSON.stringify([line.productName, line.quantity, round(getPrice(line))])
+		).sort();
+		const deliveredNet = round(delivered.reduce((total, line) => total + line.quantity * line.listPrice, 0));
+		const hasVariance = expected.grandTotal !== invoice.grandTotal || deliveredNet !== invoice.subtotal ||
+			order.currency !== invoice.currency || JSON.stringify(prices(delivered, (line) => line.listPrice)) !==
+				JSON.stringify(prices(invoice.lines, (line) => line.unitPrice));
+		if (hasVariance && !invoice.orderVarianceReason) {
+			return res.status(422).json({ msg: 'Record why the invoice prices or taxes differ from the approved delivery before issuing' });
+		}
+
+		if (invoice.currency === 'USD' && !(invoice.exchangeRate > 1)) {
+			return res.status(400).json({ msg: 'Enter the PKR exchange rate before issuing a USD invoice' });
+		}
 		if (fbrConfig.isEnabled()) {
-			if (invoice.currency === 'USD' && !(invoice.exchangeRate > 1)) {
-				return res.status(400).json({ msg: 'Enter the PKR exchange rate for a USD invoice before reporting to FBR' });
-			}
+			invoice.issuanceStartedAt = new Date();
+			invoice.issuanceEnvironment = fbrConfig.env();
+			await invoice.save();
 			const out = await transmit({
 				mode: 'post',
 				doc: toDoc(invoice),
@@ -399,6 +462,11 @@ const issueInvoice = async (req, res) => {
 			});
 			const prev = invoice.fbr?.toObject ? invoice.fbr.toObject() : invoice.fbr || {};
 			if (!out.result.ok || !out.result.irn) {
+				const definitelyRejected = fbrClient.isDefinitiveRejection(out.result);
+				if (out.errors?.length || definitelyRejected) {
+					invoice.issuanceStartedAt = undefined;
+					invoice.issuanceEnvironment = undefined;
+				}
 				invoice.fbr = {
 					...prev,
 					environment: fbrConfig.env(),
@@ -428,72 +496,130 @@ const issueInvoice = async (req, res) => {
 				attempts: (prev.attempts || 0) + 1,
 				lastErrorCode: '',
 				lastError: '',
+				pkrTotals: fbrClient.payloadLedgerTotals(out.payload),
 			};
 		}
 
 		invoice.status = 'Issued';
+		invoice.issuanceStartedAt = undefined;
+		invoice.issuanceEnvironment = undefined;
 		invoice.issuedAt = new Date();
 		invoice.issuedBy = req.user.id;
 		await invoice.save();
 
-		await Order.findByIdAndUpdate(invoice.order, {
-			fulfillmentStatus: 'invoiced',
-		});
-
-		try {
-			await safePostInvoiceIssued(invoice._id, req.user.id);
-		} catch (postError) {
-			console.error('Non-blocking invoice journal hook failed:', postError);
-		}
+		const journal = await safePostInvoiceIssued(invoice._id, req.user.id);
+		await updateOrderInvoicing(invoice.order);
 		const populated = await populateInvoice(Invoice.findById(invoice._id));
+		const message = invoice.fbr?.irn
+			? `Invoice issued and reported to FBR (IRN ${invoice.fbr.irn})`
+			: 'Invoice issued';
 		return res.json({
 			success: true,
-			msg: invoice.fbr?.irn
-				? `Invoice issued and reported to FBR (IRN ${invoice.fbr.irn})`
-				: 'Invoice issued',
+			msg: journal ? message : `${message}. Ledger posting is pending. Review Posting Repair.`,
+			ledgerPosting: journal ? 'posted' : 'pending',
 			data: populated,
 		});
 	} catch (error) {
+		if (error.name === 'VersionError') {
+			return res.status(409).json({ msg: 'Invoice changed during issuance. Refresh and check its status.' });
+		}
 		console.error('Issue Invoice Error:', error);
 		return res.status(500).json({ msg: 'Failed to issue invoice' });
 	}
 };
 
+const reconcileFbrInvoice = async (req, res) => {
+	try {
+		const { outcome } = req.body;
+		const evidence = typeof req.body.evidence === 'string' ? req.body.evidence.trim() : '';
+		if (!['accepted', 'not_posted'].includes(outcome) || !evidence || evidence.length > 1000) {
+			return res.status(400).json({ msg: 'Enter the outcome and the IRIS or integrator reconciliation reference' });
+		}
+		const result = await Invoice.db.transaction(async (session) => {
+			const invoice = await Invoice.findOne({ _id: req.params.id, isActive: true, status: 'Draft' }).session(session);
+			if (!invoice?.issuanceStartedAt) return { http: 409, msg: 'No locked FBR attempt to reconcile' };
+			const attempt = await FbrSubmission.findOne({ invoice: invoice._id, source: 'invoice', mode: 'post' }).sort({ createdAt: -1 }).session(session);
+			const environment = invoice.issuanceEnvironment || attempt?.environment;
+			if (!environment || environment !== fbrConfig.env()) return { http: 409, msg: 'Reconcile this attempt in its original FBR environment' };
+			if (attempt?.createdBy && String(attempt.createdBy) === String(req.user.id)) {
+				return { http: 403, msg: 'A different reviewer must reconcile this submission' };
+			}
+			const acceptedIrn = attempt?.irn;
+			const irn = typeof req.body.irn === 'string' ? req.body.irn.trim() : '';
+			if (outcome === 'not_posted' && (acceptedIrn || attempt?.response?.validationResponse?.invoiceStatuses?.some((item) => item.invoiceNo))) {
+				return { http: 409, msg: 'The response contains an FBR invoice number. Reconcile the accepted or partially accepted submission.' };
+			}
+			if (outcome === 'accepted') {
+				if (!attempt?.request || (attempt.irn && !attempt.ok)) {
+					return { http: 409, msg: 'A complete submitted payload and a reconciled FBR outcome are required' };
+				}
+				if (!/^[A-Z0-9-]{15,40}$/i.test(irn) || (acceptedIrn && acceptedIrn !== irn)) {
+					return { http: 422, msg: 'Enter the matching IRN verified against the submitted invoice in IRIS' };
+				}
+				const duplicate = await Invoice.exists({ _id: { $ne: invoice._id }, 'fbr.irn': irn, 'fbr.environment': environment }).session(session);
+				if (duplicate) return { http: 409, msg: 'That IRN belongs to another CRM invoice' };
+				invoice.fbr.status = 'submitted';
+				invoice.fbr.irn = irn;
+				invoice.fbr.environment = environment;
+				invoice.fbr.scenarioId = attempt?.scenarioId || invoice.fbr.scenarioId;
+				invoice.fbr.dated = attempt?.dated;
+				invoice.fbr.pkrTotals = fbrClient.payloadLedgerTotals(attempt.request);
+				invoice.fbr.submittedAt = invoice.issuanceStartedAt;
+				invoice.fbr.submittedBy = attempt?.createdBy;
+				invoice.status = 'Issued';
+				invoice.issuedAt = invoice.issuanceStartedAt;
+				invoice.issuedBy = attempt?.createdBy || req.user.id;
+			} else {
+				invoice.fbr.status = 'not_submitted';
+			}
+			invoice.fbr.lastError = '';
+			invoice.fbr.lastErrorCode = '';
+			invoice.fbrReconciliations.push({ outcome, irn: outcome === 'accepted' ? irn : undefined, evidence, reviewer: req.user.id, date: new Date() });
+			invoice.issuanceStartedAt = undefined;
+			invoice.issuanceEnvironment = undefined;
+			await invoice.save({ session });
+			if (outcome === 'accepted') await updateOrderInvoicing(invoice.order, session);
+			return { id: invoice._id };
+		});
+		if (result.http) return res.status(result.http).json({ msg: result.msg });
+		const journal = outcome === 'accepted' ? await safePostInvoiceIssued(result.id, req.user.id) : null;
+		return res.json({ success: true, msg: outcome === 'accepted' ? 'FBR invoice reconciled' : 'Draft reopened after FBR reconciliation', ledgerPosting: journal ? 'posted' : outcome === 'accepted' ? 'pending' : undefined });
+	} catch (error) {
+		console.error('Reconcile FBR Invoice Error:', error);
+		return res.status(500).json({ msg: 'Failed to reconcile FBR invoice' });
+	}
+};
+
 const cancelInvoice = async (req, res) => {
 	try {
-		const invoice = await Invoice.findById(req.params.id);
-		if (!invoice || !invoice.isActive) {
-			return res.status(404).json({ msg: 'Invoice not found' });
-		}
-		if (invoice.status === 'Cancelled') {
-			return res.status(400).json({ msg: 'Invoice is already cancelled' });
-		}
-		if (invoice.fbr?.irn && invoice.fbr?.environment === 'production') {
-			return res.status(400).json({
-				msg: 'This invoice is reported to FBR. FBR does not allow cancellation — issue a debit/credit note instead.',
-			});
-		}
 		const reason = String(req.body?.reason || '').trim();
-		if (invoice.status === 'Issued' && !reason) {
-			return res.status(400).json({ msg: 'A cancellation reason is required for issued invoices' });
-		}
-		const wasIssued = invoice.status === 'Issued';
-		invoice.status = 'Cancelled';
-		invoice.cancelledAt = new Date();
-		invoice.cancelledBy = req.user.id;
-		invoice.cancelReason = reason;
-		await invoice.save();
-
-		await Order.findByIdAndUpdate(invoice.order, {
-			fulfillmentStatus: 'forwarded_to_finance',
+		const result = await Invoice.db.transaction(async (session) => {
+			const invoice = await Invoice.findOne({ _id: req.params.id, isActive: true }).session(session);
+			if (!invoice) return { http: 404, msg: 'Invoice not found' };
+			if (invoice.status === 'Cancelled') return { http: 409, msg: 'Invoice is already cancelled' };
+			if (invoice.issuanceStartedAt) return { http: 409, msg: 'Reconcile the pending FBR submission before cancelling' };
+			if (invoice.fbr?.irn && invoice.fbr.environment === 'production') {
+				return { http: 409, msg: 'Use a linked FBR adjustment for an issued tax invoice' };
+			}
+			const wasIssued = invoice.status === 'Issued';
+			if (wasIssued && !reason) return { http: 400, msg: 'A cancellation reason is required for issued invoices' };
+			if ((await paidByDocument('invoice', [invoice._id], session)).get(invoice.id)) {
+				return { http: 409, msg: 'Void posted payment allocations before cancelling the invoice' };
+			}
+			if (await InvoiceAdjustment.exists({ invoice: invoice._id }).session(session)) {
+				return { http: 409, msg: 'The invoice has verified FBR notes and cannot be cancelled' };
+			}
+			invoice.status = 'Cancelled';
+			invoice.cancelledAt = new Date();
+			invoice.cancelledBy = req.user.id;
+			invoice.cancelReason = reason;
+			await invoice.save({ session });
+			if (wasIssued) await Order.updateOne({ _id: invoice.order, fulfillmentStatus: 'invoiced' }, { $set: { fulfillmentStatus: 'forwarded_to_finance' } }, { session });
+			return { invoice, wasIssued };
 		});
-
-		try {
-			await safeReverseInvoiceJournal(invoice._id, req.user.id, wasIssued);
-		} catch (postError) {
-			console.error('Non-blocking invoice journal reverse hook failed:', postError);
-		}
-		return res.json({ success: true, msg: 'Invoice cancelled', data: invoice });
+		if (result.http) return res.status(result.http).json({ msg: result.msg });
+		await safeReverseInvoiceJournal(result.invoice._id, req.user.id, result.wasIssued);
+		return res.json({ success: true, msg: 'Invoice cancelled', data: result.invoice });
 	} catch (error) {
 		console.error('Cancel Invoice Error:', error);
 		return res.status(500).json({ msg: 'Failed to cancel invoice' });
@@ -587,6 +713,10 @@ const getFinanceDashboard = async (req, res) => {
 		const { start, end } = getPeriodRange('monthly');
 		const sixMonthsAgo = new Date(start);
 		sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 5);
+		const pkrRate = { $cond: [{ $eq: ['$currency', 'USD'] }, { $ifNull: ['$exchangeRate', 1] }, 1] };
+		const billedTax = ['salesTax', 'furtherTax', 'extraTax', 'fedPayable'].map((key) =>
+			({ $ifNull: [`$totals.${key}`, 0] })
+		);
 
 		const [
 			queueAll,
@@ -598,7 +728,7 @@ const getFinanceDashboard = async (req, res) => {
 			issuedThisMonth,
 			recentInvoices,
 			trend,
-			overdue,
+			pastDue,
 		] = await Promise.all([
 			Delivery.find({ isActive: true, status: 'forwarded_to_finance' }).select('_id'),
 			Invoice.countDocuments({ isActive: true, status: 'Draft' }),
@@ -617,14 +747,14 @@ const getFinanceDashboard = async (req, res) => {
 				{
 					$group: {
 						_id: { y: { $year: '$issuedAt' }, m: { $month: '$issuedAt' } },
-						revenue: { $sum: '$grandTotal' },
-						salesTax: { $sum: { $ifNull: ['$totals.salesTax', 0] } },
+						revenue: { $sum: { $multiply: [{ $subtract: [{ $ifNull: ['$grandTotal', 0] }, { $add: billedTax }] }, pkrRate] } },
+						salesTax: { $sum: { $multiply: [{ $ifNull: ['$totals.salesTax', 0] }, pkrRate] } },
 						count: { $sum: 1 },
 					},
 				},
 				{ $sort: { '_id.y': 1, '_id.m': 1 } },
 			]),
-			Invoice.countDocuments({ isActive: true, status: 'Issued', dueDate: { $lt: new Date() } }),
+			Invoice.find({ isActive: true, status: 'Issued', dueDate: { $lt: new Date() } }).select('grandTotal').lean(),
 		]);
 
 		const invoiced = await Invoice.find({
@@ -633,9 +763,23 @@ const getFinanceDashboard = async (req, res) => {
 			status: { $ne: 'Cancelled' },
 		}).select('_id');
 
-		const toPkr = (inv, v) => (inv.currency === 'USD' ? (v || 0) * (inv.exchangeRate || 1) : v || 0);
-		const monthlyRevenue = issuedThisMonth.reduce((s, inv) => s + toPkr(inv, inv.grandTotal), 0);
-		const monthlySalesTax = issuedThisMonth.reduce((s, inv) => s + toPkr(inv, inv.totals?.salesTax), 0);
+		const pastDueIds = pastDue.map((invoice) => invoice._id);
+		const [paid, adjusted, notes] = await Promise.all([
+			paidByDocument('invoice', pastDueIds), invoiceAdjustmentsByDocument(pastDueIds),
+			InvoiceAdjustment.find({ documentDate: { $gte: sixMonthsAgo, $lte: end } }).lean(),
+		]);
+		const monthlyNotes = notes.filter((note) => note.documentDate >= start);
+		const monthlyRevenue = issuedThisMonth.reduce((s, inv) => s + toPkr(inv, invoiceRevenue(inv)), 0) + sumNotes(monthlyNotes, 'revenue');
+		const monthlySalesTax = issuedThisMonth.reduce((s, inv) => s + toPkr(inv, inv.totals?.salesTax), 0) + sumNotes(monthlyNotes, 'salesTax');
+		const overdue = pastDue.filter((invoice) => round(invoice.grandTotal + (adjusted.get(String(invoice._id)) || 0) - (paid.get(String(invoice._id)) || 0)) > 0).length;
+		for (const note of notes) {
+			const y = note.documentDate.getUTCFullYear(), m = note.documentDate.getUTCMonth() + 1;
+			let bucket = trend.find((row) => row._id.y === y && row._id.m === m);
+			if (!bucket) { bucket = { _id: { y, m }, revenue: 0, salesTax: 0, count: 0 }; trend.push(bucket); }
+			bucket.revenue += noteSign(note) * toPkr(note, note.revenue);
+			bucket.salesTax += noteSign(note) * toPkr(note, note.salesTax);
+		}
+		trend.sort((a, b) => a._id.y - b._id.y || a._id.m - b._id.m);
 
 		return res.json({
 			success: true,
@@ -668,6 +812,10 @@ const getFinanceDashboard = async (req, res) => {
 	}
 };
 
+const toPkr = (invoice, amount = 0) => (amount || 0) * (invoice.currency === 'USD' ? invoice.exchangeRate || 1 : 1);
+const noteSign = (note) => note.type === 'credit' ? -1 : 1;
+const sumNotes = (notes, field) => notes.reduce((total, note) => total + noteSign(note) * toPkr(note, note[field]), 0);
+
 const buildReport = async (period) => {
 	const { start, end } = getPeriodRange(period);
 
@@ -689,8 +837,9 @@ const buildReport = async (period) => {
 		status: 'forwarded_to_finance',
 	});
 
-	const sum = (k) => invoices.reduce((s, inv) => s + (inv.totals?.[k] || 0), 0);
-	const totalRevenue = invoices.reduce((s, inv) => s + (inv.grandTotal || 0), 0);
+	const adjustments = await InvoiceAdjustment.find({ documentDate: { $gte: start, $lte: end } }).lean();
+	const sum = (k) => invoices.reduce((s, inv) => s + toPkr(inv, inv.totals?.[k]), 0);
+	const totalRevenue = invoices.reduce((s, inv) => s + toPkr(inv, invoiceRevenue(inv)), 0) + sumNotes(adjustments, 'revenue');
 
 	return {
 		period,
@@ -699,14 +848,16 @@ const buildReport = async (period) => {
 		totals: {
 			invoicesIssued: invoices.length,
 			totalRevenue,
-			valueExclST: sum('valueExclST'),
-			salesTax: sum('salesTax'),
-			furtherTax: sum('furtherTax'),
+			totalBilled: invoices.reduce((total, invoice) => total + toPkr(invoice, invoice.grandTotal), 0) + sumNotes(adjustments, 'grandTotal'),
+			valueExclST: sum('valueExclST') + sumNotes(adjustments, 'revenue'),
+			salesTax: sum('salesTax') + sumNotes(adjustments, 'salesTax'),
+			furtherTax: sum('furtherTax') + sumNotes(adjustments, 'furtherTax'),
 			fbrReported: invoices.filter((i) => i.fbr?.irn).length,
 			forwarded,
 			pendingInvoicing,
 		},
 		invoices,
+		adjustments,
 	};
 };
 
@@ -786,6 +937,15 @@ const downloadFinanceReport = async (req, res) => {
 				.commit();
 		});
 
+		for (const note of report.adjustments) {
+			const sign = noteSign(note);
+			sheet.addRow({
+				invoiceNumber: `${note.type === 'credit' ? 'Credit' : 'Debit'} note`,
+				date: note.documentDate.toISOString().slice(0, 10), irn: note.irn, currency: note.currency,
+				value: sign * note.revenue, st: sign * note.salesTax, ft: sign * note.furtherTax,
+				total: sign * note.grandTotal, orderNumber: note.originalIrn,
+			}).commit();
+		}
 		await workbook.commit();
 	} catch (error) {
 		console.error('Finance Excel Error:', error);
@@ -880,7 +1040,7 @@ const runFbrScenario = async (req, res) => {
 			success: out.result.ok,
 			msg: out.result.ok
 				? mode === 'post'
-					? `${s.id} posted to FBR sandbox — IRN ${out.result.irn}`
+					? `${s.id} posted to FBR sandbox â€” IRN ${out.result.irn}`
 					: `${s.id} passed FBR validation`
 				: out.errors?.[0] || out.result.error || 'FBR rejected the scenario',
 			fbr: out.result,
@@ -934,6 +1094,7 @@ module.exports = {
 	getInvoiceById,
 	updateInvoice,
 	validateInvoiceWithFbr,
+	reconcileFbrInvoice,
 	issueInvoice,
 	cancelInvoice,
 	downloadInvoicePdf,

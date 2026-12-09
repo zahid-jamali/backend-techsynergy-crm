@@ -75,6 +75,7 @@ const FbrSchema = new Schema(
 		lastValidatedAt: Date,
 		lastErrorCode: String,
 		lastError: String,
+		pkrTotals: { revenue: Number, salesTax: Number, fed: Number },
 		attempts: { type: Number, default: 0 },
 	},
 	{ _id: false }
@@ -121,6 +122,7 @@ const InvoiceSchema = new Schema(
 		},
 
 		notes: { type: String, trim: true },
+		orderVarianceReason: { type: String, trim: true, maxlength: 1000 },
 
 		buyer: { type: BuyerSchema, default: () => ({}) },
 		tax: { type: TaxSchema, default: () => ({}) },
@@ -185,6 +187,16 @@ const InvoiceSchema = new Schema(
 		},
 
 		issuedAt: Date,
+		issuanceStartedAt: Date,
+		issuanceEnvironment: { type: String, enum: ['sandbox', 'production'] },
+		allocationVersion: { type: Number, default: 0 },
+		fbrReconciliations: [{
+			outcome: { type: String, enum: ['accepted', 'not_posted'] },
+			irn: String,
+			evidence: { type: String, required: true, maxlength: 1000 },
+			reviewer: { type: Schema.Types.ObjectId, ref: 'User' },
+			date: Date,
+		}],
 		issuedBy: {
 			type: Schema.Types.ObjectId,
 			ref: 'User',
@@ -204,6 +216,7 @@ const InvoiceSchema = new Schema(
 	},
 	{
 		timestamps: true,
+		optimisticConcurrency: true,
 	}
 );
 

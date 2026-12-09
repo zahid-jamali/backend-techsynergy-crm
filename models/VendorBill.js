@@ -42,6 +42,9 @@ const VendorBillSchema = new mongoose.Schema(
 			type: String,
 			trim: true,
 		},
+		supplierInvoiceKey: { type: String, unique: true, sparse: true },
+		purchaseOrderKey: { type: String, unique: true, sparse: true },
+		allocationVersion: { type: Number, default: 0 },
 		billDate: {
 			type: Date,
 			required: true,

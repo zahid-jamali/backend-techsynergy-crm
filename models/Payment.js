@@ -76,6 +76,7 @@ const PaymentSchema = new mongoose.Schema(
 			default: 1,
 		},
 		bankReference: String,
+		transactionKey: { type: String, unique: true, sparse: true },
 		chequeNumber: String,
 		notes: String,
 		attachment: {

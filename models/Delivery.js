@@ -67,6 +67,7 @@ const DeliverySchema = new Schema(
 				new Schema(
 					{
 						productName: { type: String, trim: true, required: true },
+						orderLine: { type: Number, min: 0 },
 						description: { type: String, trim: true },
 						uoM: { type: String, trim: true, default: 'Units' },
 						orderedQty: { type: Number, min: 0, default: 0 },
@@ -98,13 +99,14 @@ const DeliverySchema = new Schema(
 			type: Schema.Types.ObjectId,
 			ref: 'User',
 		},
+		financeVersion: { type: Number, default: 0 },
 
 		isActive: {
 			type: Boolean,
 			default: true,
 		},
 	},
-	{ timestamps: true }
+	{ timestamps: true, optimisticConcurrency: true }
 );
 
 module.exports = mongoose.model('Delivery', DeliverySchema);

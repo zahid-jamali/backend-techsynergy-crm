@@ -5,6 +5,8 @@ const getNextSequence = require('../lib/getNextSequence.js');
 const User = require('../models/Users');
 const Deals = require('../models/Deals');
 const uploadedFile = require('../lib/uploadedFile');
+const { calculateProduct, quoteTotals, round } = require('../lib/quotePricing');
+const { isValidObjectId } = require('mongoose');
 const { notifySellOrderCreated, notifySellOrderDecision } = require('../lib/notifications');
 
 let fulfillmentSynced = false;
@@ -24,265 +26,136 @@ const syncApprovedFulfillment = async () => {
 	fulfillmentSynced = true;
 };
 
+const parseOrderList = (value) => typeof value === 'string' ? JSON.parse(value) : value;
+const validTaxes = (taxes) => Array.isArray(taxes) && taxes.every((tax) =>
+	tax && typeof tax.tax === 'string' && tax.tax.trim() &&
+	tax.percent !== '' && tax.percent != null && Number.isFinite(Number(tax.percent)) && Number(tax.percent) >= 0
+);
+
+const taxTerms = (taxes = []) => taxes.map(({ tax, percent }) =>
+	JSON.stringify([String(tax || '').trim().toLowerCase(), Number(percent) || 0])
+).sort();
+
+const productTerms = (products = []) => products.map((product) => JSON.stringify([
+	String(product.productName || '').trim(),
+	String(product.description || '').trim(),
+	Number(product.quantity),
+	round(product.listPrice),
+	taxTerms(product.Tax),
+])).sort();
+
+const quoteDifferences = (order, quote) => {
+	const differences = [];
+	if (order.currency !== (quote.currency || 'PKR')) differences.push('Currency differs from the confirmed quote');
+	if (JSON.stringify(productTerms(order.products)) !== JSON.stringify(productTerms(quote.products))) {
+		differences.push('Products, quantities, unit prices or line taxes differ from the confirmed quote');
+	}
+	if (JSON.stringify(taxTerms(order.otherTax)) !== JSON.stringify(taxTerms(quote.otherTax))) {
+		differences.push('Order taxes differ from the confirmed quote');
+	}
+	const quoteTotal = quoteTotals(quote.products.map(({ quantity, listPrice, Tax }) =>
+		calculateProduct({ quantity, listPrice, Tax })
+	), quote.otherTax).grandTotal;
+	if (round(order.grandTotal) !== quoteTotal) differences.push('Order total differs from the confirmed quote');
+	return differences;
+};
+
 const createOrderFromConfirmedQuote = async (req, res) => {
 	try {
-		let {
-			quoteId,
-			products: orderProducts,
-			otherTax: requestTax = [],
-		} = req.body;
-
-		if (typeof orderProducts === 'string') {
-			try {
-				orderProducts = JSON.parse(orderProducts);
-			} catch (err) {
-				console.error('Products parse error:', err);
-				orderProducts = [];
-			}
+		const { quoteId, products, otherTax = [] } = req.body;
+		const { orderId } = req.params;
+		if (!isValidObjectId(quoteId) || (orderId && !isValidObjectId(orderId))) {
+			return res.status(400).json({ message: 'A valid confirmed quotation and order reference are required' });
 		}
 
-
-		let purchaseOrderData = null;
-
-		if (req.file) {
-			purchaseOrderData = uploadedFile(req.file);
+		let orderProducts, orderTaxes;
+		try {
+			orderProducts = parseOrderList(products);
+			orderTaxes = parseOrderList(otherTax);
+		} catch {
+			return res.status(400).json({ message: 'Products and taxes must be valid lists' });
 		}
-
-		if (!quoteId) {
-			return res.status(400).json({
-				success: false,
-				message: 'Quote ID is required',
-			});
+		if (!Array.isArray(orderProducts) || !orderProducts.length || !validTaxes(orderTaxes) ||
+			orderProducts.some((item) => !item || typeof item.productName !== 'string' || !item.productName.trim() ||
+				!Number.isFinite(Number(item.quantity)) || Number(item.quantity) < 1 ||
+				item.listPrice === '' || item.listPrice == null || !Number.isFinite(Number(item.listPrice)) ||
+				Number(item.listPrice) < 0 || !validTaxes(item.Tax ?? item.tax ?? []))) {
+			return res.status(400).json({ message: 'Enter valid product names, quantities, unit prices and taxes' });
 		}
 
 		const quote = await Quote.findById(quoteId);
-
-		if (!quote) {
-			return res.status(404).json({
-				success: false,
-				message: 'Quote not found',
-			});
+		if (!quote || !quote.isActive || quote.archivedAt ||
+			(req.user.role !== 'admin' && String(quote.quoteOwner) !== String(req.user.id))) {
+			return res.status(404).json({ message: 'Quote not found' });
 		}
-
 		if (quote.quoteStage !== 'Confirmed') {
-			return res.status(400).json({
-				success: false,
-				message: 'Order can only be created from a Confirmed quote',
-			});
+			return res.status(409).json({ message: 'Select a confirmed quote' });
 		}
-
-
-
-		if (!orderProducts.length) {
-			return res.status(400).json({
-				success: false,
-				message: 'At least one product is required',
-			});
-		}
-
-		let subtotal = 0;
-
-
 
 		const preparedProducts = orderProducts.map((item) => {
-		  const quantity = Math.max(1, Number(item.quantity) || 1);
-		  const listPrice = Math.max(0, Number(item.listPrice) || 0);
-
-		  const amount = quantity * listPrice;
-
-		  /* ================= PRODUCT TAX ================= */
-		  
-
-		  const productTaxes = Array.isArray(item.Tax)
-		    ? item.Tax
-		    : Array.isArray(item.tax)
-		    ? item.tax
-		    : [];
-
-		  let productTaxAmount = 0;
-
-		  if (productTaxes.length > 0) {
-		    productTaxes.forEach((t) => {
-		      const percent = Math.max(0, Number(t.percent) || 0);
-		      productTaxAmount += (amount * percent) / 100;
-		    });
-		  }
-
-		  const total = amount + productTaxAmount;
-
-		  subtotal += total;
-
-		  return {
-		    productName: item.productName,
-		    description: item.description || '',
-		    quantity,
-		    listPrice,
-		    amount,
-		    Tax: productTaxes,
-		    taxAmount: productTaxAmount,
-		    total,
-		  };
+			const { quantity, listPrice, Tax, amount, taxAmount, total } = calculateProduct({
+				quantity: item.quantity,
+				listPrice: item.listPrice,
+				Tax: item.Tax ?? item.tax,
+			});
+			return { productName: item.productName, description: item.description || '', quantity, listPrice, Tax, amount, taxAmount, total };
 		});
-
-		/*
-		==============================
-		TAX NORMALIZATION
-		==============================
-		*/
-
-		let normalizedTax = [];
-
-		if (typeof requestTax === 'string') {
-			try {
-				normalizedTax = JSON.parse(requestTax);
-			} catch (err) {
-				console.error('Tax JSON parse error:', err);
-				normalizedTax = [];
-			}
-		} else if (Array.isArray(requestTax)) {
-			normalizedTax = requestTax;
-		}
-
-		/*
-		==============================
-		ORDER TAX CALCULATION
-		==============================
-		*/
-
-		let totalTaxAmount = 0;
-
-		const validatedTax = normalizedTax.map((t) => {
-			const percent = Math.max(0, Number(t.percent) || 0);
-
-			const taxAmount = (subtotal * percent) / 100;
-
-			totalTaxAmount += taxAmount;
-
-			return {
-				tax: t.tax,
-				percent,
-			};
-		});
-
-		const grandTotal = subtotal + totalTaxAmount;
-
-		const seq = await getNextSequence('order');
-		const orderNumber = `TIPL-${String(seq).padStart(5, '0')}`;
-
-		console.log(preparedProducts);
-
-		const order = await Order.create({
+		const totals = quoteTotals(preparedProducts, orderTaxes);
+		const fields = {
 			finalQuote: quote._id,
-			orderNumber,
-
 			products: preparedProducts,
-
-			/* ✅ FIXED */
-			otherTax: validatedTax,
-			otherTaxAmount: totalTaxAmount,
-
+			otherTax: totals.otherTax,
+			otherTaxAmount: totals.otherTaxAmount,
+			subtotal: totals.subTotal,
+			grandTotal: totals.grandTotal,
 			currency: quote.currency || 'PKR',
-
-			purchaseOrder: purchaseOrderData,
-
-			subtotal,
-
-			grandTotal,
-
 			confirmedDate: new Date(),
-
+			status: 'Pending',
 			isSOApproved: false,
 			fulfillmentStatus: 'awaiting_approval',
+			...(req.file ? { purchaseOrder: uploadedFile(req.file) } : {}),
+		};
 
-			createdBy: req.user?.id,
-		});
-
+		let order;
+		if (orderId) {
+			order = await Order.findOneAndUpdate(
+				{ _id: orderId, isActive: true, status: 'Returned', createdBy: req.user.id },
+				{ $set: fields, $unset: { reviewReason: '', decidedBy: '', decidedAt: '' } },
+				{ new: true, runValidators: true }
+			);
+			if (!order) return res.status(409).json({ message: 'Only your returned orders can be resubmitted' });
+		} else {
+			const seq = await getNextSequence('order');
+			order = await Order.create({
+				...fields,
+				orderNumber: `TIPL-${String(seq).padStart(5, '0')}`,
+				createdBy: req.user.id,
+			});
+		}
 		await notifySellOrderCreated(order, quote, req.user);
-
-		return res.status(201).json({
+		return res.status(orderId ? 200 : 201).json({
 			success: true,
-			message: 'Sales Order created successfully',
+			message: orderId ? 'Sales order resubmitted for review' : 'Sales order created',
 			data: order,
 		});
 	} catch (error) {
-		console.error('Create Order Error:', error);
-
-		return res.status(500).json({
-			success: false,
-			message: 'Failed to create order',
-			error: error.message,
-		});
+		console.error('Save sales order:', error);
+		return res.status(500).json({ message: 'Failed to save sales order' });
 	}
 };
 
 const deleteOrder = async (req, res) => {
 	try {
-		const { orderId } = req.params;
-
-		if (!orderId) {
-			return res.status(400).json({
-				success: false,
-				message: 'Order ID is required',
-			});
-		}
-
-		/*
-		==============================
-		FIND ORDER
-		==============================
-		*/
-
-		const order = await Order.findById(orderId);
-
-		if (!order || !order.isActive) {
-			return res.status(404).json({
-				success: false,
-				message: 'Order not found',
-			});
-		}
-
-		if (order.isSOApproved) {
-			return res.status(400).json({
-				success: false,
-				message: 'Approved orders cannot be deleted',
-			});
-		}
-
-		if (order.status !== 'Pending') {
-			return res.status(400).json({
-				success: false,
-				message: 'Only Pending orders can be deleted',
-			});
-		}
-
-		/*
-		==============================
-		SOFT DELETE
-		==============================
-		*/
-
-		order.isActive = false;
-
-		await order.save();
-
-		/*
-		==============================
-		RESPONSE
-		==============================
-		*/
-
-		return res.status(200).json({
-			success: true,
-			message: 'Order deleted successfully',
-		});
+		const owner = req.user.role === 'admin' ? {} : { createdBy: req.user.id };
+		const updated = await Order.updateOne(
+			{ _id: req.params.orderId, isActive: true, status: 'Pending', ...owner },
+			{ $set: { isActive: false } }
+		);
+		if (!updated.modifiedCount) return res.status(404).json({ message: 'Pending order not found' });
+		return res.json({ success: true, message: 'Order deleted successfully' });
 	} catch (error) {
 		console.error('Delete Order Error:', error);
-
-		return res.status(500).json({
-			success: false,
-			message: 'Failed to delete order',
-			error: error.message,
-		});
+		return res.status(500).json({ message: 'Failed to delete order' });
 	}
 };
 
@@ -313,7 +186,8 @@ const getMyOrders = async (req, res) => {
 		};
 
 		if (typeof isSOApproved !== 'undefined') {
-			filter.isSOApproved = isSOApproved === 'true';
+			if (isSOApproved === 'true') Object.assign(filter, { isSOApproved: true, status: 'Accepted' });
+			else filter.status = { $ne: 'Accepted' };
 		}
 
 		/*
@@ -432,7 +306,8 @@ const getAllOrders = async (req, res) => {
 		};
 
 		if (typeof isSOApproved !== 'undefined') {
-			filter.isSOApproved = isSOApproved === 'true';
+			if (isSOApproved === 'true') Object.assign(filter, { isSOApproved: true, status: 'Accepted' });
+			else filter.status = { $ne: 'Accepted' };
 		}
 
 		if (fulfillmentStatus) {
@@ -490,7 +365,7 @@ const getAllOrders = async (req, res) => {
 						},
 					],
 				})
-				.populate('createdBy')
+				.populate('createdBy', 'name email')
 				.sort({
 					createdAt: -1,
 				})
@@ -532,83 +407,78 @@ const getAllOrders = async (req, res) => {
 const soApproval = async (req, res) => {
 	try {
 		const { orderId } = req.params;
-		const { status } = req.body;
-
-		const order = await Order.findById(orderId).populate('finalQuote');
-
-		if (!order) {
-			return res.status(404).json({
-				msg: 'Order not found',
-			});
+		const { status, purchaseOrderReviewed } = req.body;
+		const reason = typeof req.body.reason === 'string' ? req.body.reason.trim() : '';
+		if (!['Accepted', 'Rejected', 'Returned'].includes(status) || !isValidObjectId(orderId)) {
+			return res.status(400).json({ msg: 'A valid order and review decision are required' });
+		}
+		if ((status !== 'Accepted' && !reason) || reason.length > 1000) {
+			return res.status(400).json({ msg: 'Enter a review reason of at most 1000 characters' });
 		}
 
-		if (order.isSOApproved) {
-			return res.status(400).json({
-				msg: 'Order already processed',
-			});
-		}
-
-		order.isSOApproved = true;
-		order.status = status;
-		if (status === 'Accepted') {
-			order.fulfillmentStatus = 'ready_for_operations';
-		}
-
-		await order.save();
-
-		const deal = await Deals.findById(order.finalQuote.deal);
-
-		if (deal) {
+		const decision = await Order.db.transaction(async (session) => {
+			const order = await Order.findOne({ _id: orderId, isActive: true }).session(session).populate('finalQuote');
+			if (!order) return { http: 404, msg: 'Order not found' };
+			if (order.status !== 'Pending') return { http: 409, msg: 'Order has already been reviewed' };
+			if (String(order.createdBy) === String(req.user.id)) {
+				return { http: 403, msg: 'An independent reviewer must decide this order' };
+			}
 			if (status === 'Accepted') {
-				deal.amount = order.grandTotal;
-
-				deal.currency = order.currency;
-
-				deal.probability = 100;
-
-				deal.closingDate = new Date();
-
-				deal.stage = 'Closed Won';
-			} else {
-				deal.stage = 'Closed Lost';
+				if (!order.finalQuote?.isActive || order.finalQuote.archivedAt || order.finalQuote.quoteStage !== 'Confirmed') {
+					return { http: 409, msg: 'Approval requires an active confirmed quote' };
+				}
+				const differences = quoteDifferences(order, order.finalQuote);
+				if (differences.length) return { http: 409, msg: 'Return this order to Sales to correct the quote differences', differences };
+				if (order.purchaseOrder?.url && purchaseOrderReviewed !== true) {
+					return { http: 400, msg: 'Confirm that you checked the attached customer PO against the order' };
+				}
 			}
 
-			await deal.save();
-		}
-
-		const owner = await User.findById(order.createdBy);
-
-		if (owner && status === 'Accepted') {
-			let amountToAdd = order.subtotal || 0;
-
-			if (order.currency === 'USD') {
-				const totalInPKR = await convertCurrency(
-					amountToAdd,
-					'USD',
-					'PKR'
-				);
-
-				amountToAdd = totalInPKR;
+			const date = new Date();
+			const accepted = status === 'Accepted';
+			const updated = await Order.findOneAndUpdate(
+				{ _id: order._id, isActive: true, status: 'Pending' },
+				{
+					$set: {
+						status,
+						isSOApproved: accepted,
+						decidedBy: req.user.id,
+						decidedAt: date,
+						reviewReason: reason,
+						fulfillmentStatus: accepted ? 'ready_for_operations' : 'awaiting_approval',
+					},
+					$push: { reviewHistory: {
+						status, reviewer: req.user.id, date, reason,
+						purchaseOrderReviewed: accepted && Boolean(order.purchaseOrder?.url),
+					} },
+				},
+				{ session, new: true, runValidators: true }
+			);
+			if (!updated) return { http: 409, msg: 'Order has already been reviewed' };
+			if (order.finalQuote?.deal && status !== 'Returned') {
+				const fields = accepted
+					? { amount: order.grandTotal, currency: order.currency, probability: 100, closingDate: date, stage: 'Closed Won' }
+					: { stage: 'Closed Lost' };
+				const dealFilter = { _id: order.finalQuote.deal };
+				if (!accepted) dealFilter.stage = { $ne: 'Closed Won' };
+				await Deals.updateOne(dealFilter, { $set: fields }, { session });
 			}
-
-			owner.totalSell = (owner.totalSell || 0) + amountToAdd;
-
-			await owner.save();
-		}
-
-		await notifySellOrderDecision(order, owner, status);
-
-		return res.status(200).json({
-			success: true,
-			message: `Order ${status}`,
-			data: order,
+			const owner = await User.findById(order.createdBy).session(session);
+			if (owner && accepted) {
+				const subtotal = order.subtotal || 0;
+				const amount = order.currency === 'USD' ? await convertCurrency(subtotal, 'USD', 'PKR') : subtotal;
+				if (!Number.isFinite(amount)) throw new Error('Could not determine the sales credit in PKR');
+				await User.updateOne({ _id: owner._id }, { $inc: { totalSell: amount } }, { session });
+			}
+			return { order: updated, owner };
 		});
+
+		if (decision.http) return res.status(decision.http).json({ msg: decision.msg, differences: decision.differences });
+		await notifySellOrderDecision(decision.order, decision.owner, status);
+		return res.json({ success: true, message: `Order ${status}`, data: decision.order });
 	} catch (error) {
 		console.error('SO Approval Error:', error);
-
-		return res.status(500).json({
-			msg: 'Internal Server error',
-		});
+		return res.status(500).json({ msg: 'Could not complete the sales order review' });
 	}
 };
 
