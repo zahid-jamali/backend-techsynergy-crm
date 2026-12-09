@@ -72,6 +72,14 @@ curl -fsS -D - -o /dev/null -H 'Origin: https://your-site.netlify.app' \
 
 For a prebuilt image, the backend repository's **Verify backend Docker image** workflow exports a Linux amd64 image after a successful test. The default VPS instructions build the exact checked-out source locally and also work on a supported ARM64 VPS.
 
+On an amd64 VPS, download and unzip the `crm-backend-amd64` artifact from the successful run for your checked-out commit. To use it instead of building locally, run these commands from the backend checkout:
+
+```sh
+sudo docker load -i /path/to/crm-backend-amd64.tar.gz
+sudo docker tag "crm-backend:$(git rev-parse HEAD)" techsynergy-crm-backend:local
+sudo docker compose up -d --no-build --wait
+```
+
 ## 4. Point Netlify to the new backend
 
 1. Open the frontend project in Netlify. In **Project configuration → Environment variables**, set the production value of `REACT_APP_BACKEND_URL` to `https://api.example.com/api/`. Keep the trailing `/` because the frontend appends route names.

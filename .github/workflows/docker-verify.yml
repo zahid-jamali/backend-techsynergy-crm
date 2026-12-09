@@ -30,12 +30,21 @@ jobs:
             sleep 2
           done
           docker exec crm-mongo mongosh --quiet --eval 'rs.initiate({_id:"crm-smoke",members:[{_id:0,host:"crm-mongo:27017"}]})'
+          for attempt in $(seq 1 30); do
+            if docker exec crm-mongo mongosh --quiet --eval 'quit(db.hello().isWritablePrimary ? 0 : 1)' >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          docker exec crm-mongo mongosh --quiet --eval 'quit(db.hello().isWritablePrimary ? 0 : 1)'
           docker run -d --name crm-api --network crm-smoke -p 127.0.0.1:2222:2222 \
             -e MONGODB_URI=mongodb://crm-mongo:27017/crm_smoke?replicaSet=crm-smoke \
             -e JWT_SECRET=isolated-ci-smoke-test-only \
             -e API_CORS_ORIGINS=https://crm-preview.example.invalid -e FBR_ENABLED=false \
             crm-backend:${GITHUB_SHA}
-          curl -fsS --retry 20 --retry-delay 2 --retry-connrefused http://127.0.0.1:2222/ready
+          for attempt in $(seq 1 20); do
+            if curl -fs --max-time 3 http://127.0.0.1:2222/ready >/dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:2222/ready
           curl -fsS http://127.0.0.1:2222/health
           curl -fsS -D /tmp/allowed-headers -o /dev/null -H 'Origin: https://crm-preview.example.invalid' http://127.0.0.1:2222/api/user/captcha
           grep -qi '^access-control-allow-origin: https://crm-preview.example.invalid' /tmp/allowed-headers
