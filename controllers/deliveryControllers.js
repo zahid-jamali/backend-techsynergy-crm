@@ -129,9 +129,35 @@ const syncApprovedOrders = async () => {
 	synced = true;
 };
 
+const isDirectCompletion = (body) => body.completionMethod === 'direct';
+
+const completeDelivery = async (delivery, order, prior, userId, direct, session) => {
+	let remaining;
+	try {
+		remaining = remainingDeliveryQuantities(order, [...prior, delivery]);
+		if (remaining.some((quantity) => quantity < 0)) return 'Delivered quantities exceed the remaining approved order quantities';
+	} catch (error) { return error.message; }
+	const date = new Date();
+	delivery.status = direct ? 'forwarded_to_finance' : 'delivered';
+	delivery.completionMethod = direct ? 'direct' : 'signed_challan';
+	delivery.deliveredAt = date;
+	delivery.deliveredBy = userId;
+	if (direct) {
+		delivery.forwardedAt = date;
+		delivery.forwardedBy = userId;
+	}
+	await delivery.save({ session });
+	const fulfillmentStatus = direct
+		? (remaining.some((quantity) => quantity > 0) ? 'ready_for_operations' : 'forwarded_to_finance')
+		: 'delivered';
+	await Order.updateOne({ _id: order._id }, { $set: { fulfillmentStatus } }, { session });
+	return null;
+};
+
 const createDelivery = async (req, res) => {
 	try {
 		const { orderId, status } = req.body;
+		const direct = isDirectCompletion(req.body);
 
 		if (!orderId) {
 			return res.status(400).json({ msg: 'Sell order is required' });
@@ -151,7 +177,11 @@ const createDelivery = async (req, res) => {
 		}
 
 		const result = await Delivery.db.transaction(async (session) => {
-			await Order.updateOne({ _id: order._id }, { $inc: { deliveryVersion: 1 } }, { session });
+			const lockedOrder = await Order.findOneAndUpdate(
+				{ _id: order._id, isActive: true, isSOApproved: true, status: 'Accepted' },
+				{ $inc: { deliveryVersion: 1 } }, { session, new: true }
+			);
+			if (!lockedOrder) return { msg: 'An active, approved order is required' };
 			const deliveries = await Delivery.find({ order: orderId, isActive: true }).session(session);
 			const open = deliveries.find((delivery) => delivery.status !== 'forwarded_to_finance');
 			if (open) return { msg: 'Complete and forward the current delivery first', data: open };
@@ -170,18 +200,24 @@ const createDelivery = async (req, res) => {
 				supportingDocuments: (files.supportingDocuments || []).map(fileFromMulter), createdBy: req.user.id,
 			});
 			applyDetails(delivery, req.body);
-			await delivery.save({ session });
-			await Order.updateOne({ _id: order._id }, { $set: { fulfillmentStatus: 'in_delivery' } }, { session });
+			if (direct) {
+				const msg = await completeDelivery(delivery, lockedOrder, deliveries, req.user.id, true, session);
+				if (msg) return { msg, http: 422 };
+			} else {
+				await delivery.save({ session });
+				await Order.updateOne({ _id: order._id }, { $set: { fulfillmentStatus: 'in_delivery' } }, { session });
+			}
 			return { delivery };
 		});
-		if (!result.delivery) return res.status(409).json(result);
+		if (!result.delivery) return res.status(result.http || 409).json(result);
 		const { delivery } = result;
 
 		const populated = await populateDelivery(Delivery.findById(delivery._id));
+		if (direct) await notifyDeliveryCompleted(populated, req.user);
 
 		return res.status(201).json({
 			success: true,
-			msg: 'Delivery created',
+			msg: direct ? 'Direct delivery recorded and sent to Finance' : 'Delivery created',
 			data: populated,
 		});
 	} catch (error) {
@@ -280,6 +316,7 @@ const updateDelivery = async (req, res) => {
 
 const markDelivered = async (req, res) => {
 	try {
+		const direct = isDirectCompletion(req.body || {});
 		const delivery = await Delivery.findById(req.params.id);
 		if (!delivery || !delivery.isActive) {
 			return res.status(404).json({ msg: 'Delivery not found' });
@@ -300,12 +337,12 @@ const markDelivered = async (req, res) => {
 			return res.status(400).json({ msg: 'The delivery is already signed' });
 		}
 		applyDetails(delivery, req.body);
-		if (!delivery.deliveryNote?.url) {
+		if (!direct && !delivery.deliveryNote?.url) {
 			return res.status(400).json({
 				msg: 'Upload the signed delivery challan copy before marking as delivered',
 			});
 		}
-		if (!delivery.receivedBy) {
+		if (!direct && !delivery.receivedBy) {
 			return res.status(400).json({ msg: 'Enter who received the goods before marking as delivered' });
 		}
 
@@ -319,15 +356,7 @@ const markDelivered = async (req, res) => {
 				order: order._id, _id: { $ne: delivery._id }, isActive: true,
 				status: { $in: ['delivered', 'forwarded_to_finance'] },
 			}).session(session);
-			try {
-				const remaining = remainingDeliveryQuantities(order, [...prior, delivery]);
-				if (remaining.some((quantity) => quantity < 0)) return 'Delivered quantities exceed the remaining approved order quantities';
-			} catch (error) { return error.message; }
-			delivery.status = 'delivered';
-			delivery.deliveredAt = new Date();
-			await delivery.save({ session });
-			await Order.updateOne({ _id: order._id }, { $set: { fulfillmentStatus: 'delivered' } }, { session });
-			return null;
+			return completeDelivery(delivery, order, prior, req.user.id, direct, session);
 		});
 		if (result) return res.status(422).json({ msg: result });
 
@@ -335,11 +364,12 @@ const markDelivered = async (req, res) => {
 		await notifyDeliveryCompleted(populated, req.user);
 		return res.json({
 			success: true,
-			msg: 'Marked as delivered',
+			msg: direct ? 'Direct delivery recorded and sent to Finance' : 'Marked as delivered',
 			data: populated,
 		});
 	} catch (error) {
 		console.error('Mark Delivered Error:', error);
+		if (error.name === 'VersionError') return res.status(409).json({ msg: 'Delivery changed. Refresh before retrying.' });
 		return res.status(500).json({ msg: 'Failed to mark delivered' });
 	}
 };

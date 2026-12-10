@@ -88,6 +88,8 @@ const DeliverySchema = new Schema(
 		},
 
 		deliveredAt: Date,
+		deliveredBy: { type: Schema.Types.ObjectId, ref: 'User' },
+		completionMethod: { type: String, enum: ['direct', 'signed_challan'] },
 		forwardedAt: Date,
 
 		createdBy: {
