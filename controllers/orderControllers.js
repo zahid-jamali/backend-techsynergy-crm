@@ -29,24 +29,30 @@ const syncApprovedFulfillment = async () => {
 const parseOrderList = (value) => typeof value === 'string' ? JSON.parse(value) : value;
 const validTaxes = (taxes) => Array.isArray(taxes) && taxes.every((tax) =>
 	tax && typeof tax.tax === 'string' && tax.tax.trim() &&
-	tax.percent !== '' && tax.percent != null && Number.isFinite(Number(tax.percent)) && Number(tax.percent) >= 0
+	(typeof tax.percent === 'number' || (typeof tax.percent === 'string' && tax.percent.trim())) &&
+	Number.isFinite(Number(tax.percent)) && Number(tax.percent) >= 0
 );
 
 const taxTerms = (taxes = []) => taxes.map(({ tax, percent }) =>
 	JSON.stringify([String(tax || '').trim().toLowerCase(), Number(percent) || 0])
 ).sort();
 
-const productTerms = (products = []) => products.map((product) => JSON.stringify([
+const productTerms = (products = [], includePricing = true) => products.map((product) => JSON.stringify([
 	String(product.productName || '').trim(),
 	String(product.description || '').trim(),
 	Number(product.quantity),
-	round(product.listPrice),
-	taxTerms(product.Tax),
+	...(includePricing ? [round(product.listPrice), taxTerms(product.Tax)] : []),
 ])).sort();
 
 const quoteDifferences = (order, quote) => {
 	const differences = [];
 	if (order.currency !== (quote.currency || 'PKR')) differences.push('Currency differs from the confirmed quote');
+	if (order.financePricingEditedBy) {
+		if (JSON.stringify(productTerms(order.products, false)) !== JSON.stringify(productTerms(quote.products, false))) {
+			differences.push('Products or quantities differ from the confirmed quote');
+		}
+		return differences;
+	}
 	if (JSON.stringify(productTerms(order.products)) !== JSON.stringify(productTerms(quote.products))) {
 		differences.push('Products, quantities, unit prices or line taxes differ from the confirmed quote');
 	}
@@ -120,7 +126,7 @@ const createOrderFromConfirmedQuote = async (req, res) => {
 		if (orderId) {
 			order = await Order.findOneAndUpdate(
 				{ _id: orderId, isActive: true, status: 'Returned', createdBy: req.user.id },
-				{ $set: fields, $unset: { reviewReason: '', decidedBy: '', decidedAt: '' } },
+				{ $set: fields, $unset: { reviewReason: '', decidedBy: '', decidedAt: '', financePricingEditedBy: '', financePricingEditedAt: '' } },
 				{ new: true, runValidators: true }
 			);
 			if (!order) return res.status(409).json({ message: 'Only your returned orders can be resubmitted' });
@@ -233,6 +239,7 @@ const getMyOrders = async (req, res) => {
 						},
 					],
 				})
+				.select('-financePricingHistory')
 				.sort({
 					createdAt: -1,
 				})
@@ -366,6 +373,8 @@ const getAllOrders = async (req, res) => {
 					],
 				})
 				.populate('createdBy', 'name email')
+				.populate('financePricingEditedBy', 'name')
+				.select('-financePricingHistory')
 				.sort({
 					createdAt: -1,
 				})
@@ -404,6 +413,75 @@ const getAllOrders = async (req, res) => {
 	}
 };
 
+const updateFinancePricing = async (req, res) => {
+	try {
+		const { orderId } = req.params;
+		const { products, otherTax, updatedAt } = req.body;
+		const reason = typeof req.body.reason === 'string' ? req.body.reason.trim() : '';
+		const validPrice = (price) => (typeof price === 'number' || (typeof price === 'string' && price.trim())) &&
+			Number.isFinite(Number(price)) && Number(price) >= 0;
+		if (!isValidObjectId(orderId) || !reason || reason.length > 1000 || !Array.isArray(products) ||
+			!products.length || products.some((line) => !line || !validPrice(line.listPrice) || !validTaxes(line.Tax)) ||
+			!validTaxes(otherTax)) {
+			return res.status(400).json({ msg: 'Enter valid prices and taxes and a correction reason up to 1000 characters' });
+		}
+
+		const order = await Order.findOne({ _id: orderId, isActive: true });
+		if (!order) return res.status(404).json({ msg: 'Order not found' });
+		if (order.status !== 'Pending' || order.isSOApproved) {
+			return res.status(409).json({ msg: 'Only orders awaiting approval can be edited' });
+		}
+		if (String(order.createdBy) === String(req.user.id)) {
+			return res.status(403).json({ msg: 'An independent reviewer must edit this order' });
+		}
+		if ((order.updatedAt?.toISOString() || null) !== updatedAt || products.length !== order.products.length) {
+			return res.status(409).json({ msg: 'Order changed. Refresh the order before editing.' });
+		}
+
+		const corrected = order.products.map((line, index) => {
+			const { listPrice, Tax } = products[index];
+			const calculated = calculateProduct({ quantity: line.quantity, listPrice, Tax });
+			return {
+				productName: line.productName, description: line.description, quantity: line.quantity,
+				listPrice: calculated.listPrice, Tax: calculated.Tax, amount: calculated.amount,
+				taxAmount: calculated.taxAmount, total: calculated.total,
+			};
+		});
+		const totals = quoteTotals(corrected, otherTax);
+		if (!Number.isFinite(totals.grandTotal)) return res.status(400).json({ msg: 'The corrected total is out of range' });
+		const fields = {
+			products: corrected, otherTax: totals.otherTax, otherTaxAmount: totals.otherTaxAmount,
+			subtotal: totals.subTotal, grandTotal: totals.grandTotal,
+		};
+		const amounts = (lines, taxes, grandTotal) => ({
+			products: lines.map(({ productName, quantity, listPrice, Tax }) => ({
+				productName, quantity, listPrice, Tax: (Tax || []).map(({ tax, percent }) => ({ tax, percent })),
+			})),
+			otherTax: taxes.map(({ tax, percent }) => ({ tax, percent })),
+			grandTotal,
+		});
+		const before = amounts(order.products, order.otherTax, order.grandTotal);
+		const after = amounts(corrected, totals.otherTax, totals.grandTotal);
+		if (JSON.stringify(before) === JSON.stringify(after)) {
+			return res.status(400).json({ msg: 'Change a price or tax before saving' });
+		}
+		const date = new Date();
+		const updated = await Order.findOneAndUpdate(
+			{ _id: orderId, isActive: true, status: 'Pending', updatedAt: order.updatedAt ?? null },
+			{
+				$set: { ...fields, financePricingEditedBy: req.user.id, financePricingEditedAt: date },
+				$push: { financePricingHistory: { editor: req.user.id, date, reason, before, after } },
+			},
+			{ new: true, runValidators: true }
+		).select('-financePricingHistory').populate('financePricingEditedBy', 'name');
+		if (!updated) return res.status(409).json({ msg: 'Order changed. Refresh the order before editing.' });
+		return res.json({ success: true, data: updated });
+	} catch (error) {
+		console.error('Finance pricing update error:', error);
+		return res.status(500).json({ msg: 'Could not save the pricing correction' });
+	}
+};
+
 const soApproval = async (req, res) => {
 	try {
 		const { orderId } = req.params;
@@ -420,6 +498,9 @@ const soApproval = async (req, res) => {
 			const order = await Order.findOne({ _id: orderId, isActive: true }).session(session).populate('finalQuote');
 			if (!order) return { http: 404, msg: 'Order not found' };
 			if (order.status !== 'Pending') return { http: 409, msg: 'Order has already been reviewed' };
+			if (req.body.updatedAt !== undefined && (order.updatedAt?.toISOString() || null) !== req.body.updatedAt) {
+				return { http: 409, msg: 'Order changed. Refresh the order before reviewing.' };
+			}
 			if (String(order.createdBy) === String(req.user.id)) {
 				return { http: 403, msg: 'An independent reviewer must decide this order' };
 			}
@@ -487,5 +568,6 @@ module.exports = {
 	getMyOrders,
 	deleteOrder,
 	getAllOrders,
+	updateFinancePricing,
 	soApproval,
 };

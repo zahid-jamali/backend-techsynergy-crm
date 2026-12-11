@@ -19,6 +19,8 @@ router.get('/all', verifyJWT, requireRoles('admin', 'finance', 'operations'), co
 
 router.delete('/:orderId/delete', verifyJWT, controller.deleteOrder);
 
+router.patch('/:orderId/finance-pricing', verifyJWT, requireFinance, controller.updateFinancePricing);
+
 router.patch(
 	'/:orderId/approval',
 	verifyJWT,

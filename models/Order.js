@@ -111,6 +111,16 @@ const OrderSchema = new Schema(
 		decidedAt: Date,
 		deliveryVersion: { type: Number, default: 0 },
 		reviewReason: { type: String, trim: true, maxlength: 1000 },
+		financePricingEditedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+		financePricingEditedAt: Date,
+		financePricingHistory: [{
+			_id: false,
+			editor: { type: Schema.Types.ObjectId, ref: 'User' },
+			date: Date,
+			reason: String,
+			before: Schema.Types.Mixed,
+			after: Schema.Types.Mixed,
+		}],
 		reviewHistory: [{
 			_id: false,
 			status: { type: String, enum: ['Accepted', 'Rejected', 'Returned'] },

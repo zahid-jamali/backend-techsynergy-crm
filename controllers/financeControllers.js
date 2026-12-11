@@ -5,6 +5,7 @@ const { paidByDocument, invoiceAdjustmentsByDocument } = require('../lib/ledger/
 const InvoiceAdjustment = require('../models/InvoiceAdjustment');
 const { deliveredOrderLines, remainingDeliveryQuantities } = require('../lib/deliveredOrderLines');
 const Account = require('../models/Account');
+const { isValidObjectId } = require('mongoose');
 const FbrSubmission = require('../models/FbrSubmission');
 const getNextSequence = require('../lib/getNextSequence');
 const ExcelJS = require('exceljs');
@@ -49,6 +50,7 @@ const populateInvoice = (query) =>
 		})
 		.populate('createdBy', 'name email')
 		.populate('issuedBy', 'name email')
+		.populate('replacesInvoice', 'invoiceNumber')
 		.populate('fbr.submittedBy', 'name email');
 
 const getPeriodRange = (period = 'monthly', base = new Date()) => {
@@ -96,12 +98,30 @@ const termsToDays = (terms = '') => {
 
 const createInvoiceFromDelivery = async (req, res) => {
 	try {
-		const { deliveryId, customerRefNo, description, termsAndConditions } = req.body;
-		if (!deliveryId) return res.status(400).json({ msg: 'Delivery is required' });
+		const { deliveryId, cancelledInvoiceId, customerRefNo, description, termsAndConditions } = req.body;
+		if (!isValidObjectId(cancelledInvoiceId || deliveryId)) {
+			return res.status(400).json({ msg: 'A valid delivery or cancelled invoice is required' });
+		}
 
 		const result = await Invoice.db.transaction(async (session) => {
+			let targetDelivery = deliveryId;
+			let cancelled;
+			if (cancelledInvoiceId) {
+				cancelled = await Invoice.findOne({ _id: cancelledInvoiceId, isActive: true, status: 'Cancelled' }).session(session);
+				if (!cancelled) return { http: 404, msg: 'Cancelled invoice not found' };
+				if (cancelled.issuanceStartedAt || (cancelled.fbr?.irn && cancelled.fbr.environment !== 'sandbox')) {
+					return { http: 409, msg: 'Reconcile the FBR submission or use the linked adjustment workflow' };
+				}
+				targetDelivery = cancelled.delivery;
+				if (!targetDelivery) {
+					const candidates = await Delivery.find({ order: cancelled.order, isActive: true, status: 'forwarded_to_finance' })
+						.select('_id').limit(2).session(session);
+					if (candidates.length !== 1) return { http: 409, msg: 'Open the Finance queue and select the specific delivery to invoice' };
+					targetDelivery = candidates[0]._id;
+				}
+			}
 			const delivery = await Delivery.findOneAndUpdate(
-				{ _id: deliveryId, isActive: true, status: 'forwarded_to_finance' },
+				{ _id: targetDelivery, ...(cancelled ? { order: cancelled.order } : {}), isActive: true, status: 'forwarded_to_finance' },
 				{ $inc: { financeVersion: 1 } },
 				{ session, new: true }
 			).populate({
@@ -113,8 +133,16 @@ const createInvoiceFromDelivery = async (req, res) => {
 			if (!order?.isActive || order.status !== 'Accepted' || !order.isSOApproved) {
 				return { http: 409, msg: 'The delivery must belong to an approved sales order' };
 			}
-			const existing = await Invoice.findOne({ delivery: deliveryId, isActive: true, status: { $ne: 'Cancelled' } }).session(session);
-			if (existing) return { http: 409, msg: 'An invoice already exists for this delivery', data: existing };
+			const onDelivery = { order: order._id, isActive: true, $or: [{ delivery: delivery._id }, { delivery: null }] };
+			const existing = await Invoice.findOne({ ...onDelivery, status: { $ne: 'Cancelled' } }).session(session);
+			if (existing) return cancelled
+				? { http: 200, id: existing._id }
+				: { http: 409, msg: 'An invoice already exists for this delivery', data: existing };
+			const cancelledInvoices = await Invoice.find({ ...onDelivery, status: 'Cancelled' })
+				.select('delivery fbr.irn fbr.environment issuanceStartedAt').sort({ cancelledAt: -1, createdAt: -1 }).session(session);
+			if (cancelledInvoices.some((inv) => inv.issuanceStartedAt || (inv.fbr?.irn && inv.fbr.environment !== 'sandbox'))) {
+				return { http: 409, msg: 'This delivery has a cancelled invoice that requires FBR reconciliation or an adjustment' };
+			}
 
 			let products;
 			try {
@@ -129,6 +157,7 @@ const createInvoiceFromDelivery = async (req, res) => {
 				invoiceNumber: `INV-${documentDate.getFullYear()}-${String(seq).padStart(5, '0')}`,
 				order: order._id,
 				delivery: delivery._id,
+				replacesInvoice: cancelled?._id || cancelledInvoices.find((inv) => inv.delivery)?._id,
 				documentDate,
 				paymentTerms: 'Net 30',
 				dueDate: addDays(documentDate, 30),
@@ -147,7 +176,7 @@ const createInvoiceFromDelivery = async (req, res) => {
 
 		if (!result.id) return res.status(result.http).json({ msg: result.msg, data: result.data });
 		const data = await populateInvoice(Invoice.findById(result.id));
-		return res.status(201).json({ success: true, msg: 'Draft invoice created from delivered quantities', data });
+		return res.status(result.http).json({ success: true, msg: result.http === 201 ? 'Draft invoice created from delivered quantities' : 'Invoice already exists', data });
 	} catch (error) {
 		console.error('Create Invoice Error:', error);
 		return res.status(500).json({ msg: 'Failed to create invoice' });
@@ -337,7 +366,7 @@ const updateInvoice = async (req, res) => {
 };
 
 const fbrErrorResponse = (res, out, fallback) =>
-	res.status(422).json({
+	res.status(['connection_error', 'transport_error'].includes(out.result?.responseKind) ? 502 : 422).json({
 		msg: out.errors?.length ? out.errors[0] : out.result?.error || fallback,
 		errors: out.errors || [],
 		fbr: out.result,
@@ -462,8 +491,9 @@ const issueInvoice = async (req, res) => {
 			});
 			const prev = invoice.fbr?.toObject ? invoice.fbr.toObject() : invoice.fbr || {};
 			if (!out.result.ok || !out.result.irn) {
-				const definitelyRejected = fbrClient.isDefinitiveRejection(out.result);
-				if (out.errors?.length || definitelyRejected) {
+				const canRetry = out.errors?.length || fbrClient.isDefinitiveRejection(out.result) ||
+					out.result.responseKind === 'connection_error';
+				if (canRetry) {
 					invoice.issuanceStartedAt = undefined;
 					invoice.issuanceEnvironment = undefined;
 				}
@@ -474,10 +504,11 @@ const issueInvoice = async (req, res) => {
 					status: 'failed',
 					attempts: (prev.attempts || 0) + 1,
 					lastErrorCode: out.result.errorCode || '',
-					lastError: out.errors?.join('; ') || out.result.error,
+					lastError: out.errors?.join('; ') || out.result.error ||
+						'FBR returned no invoice reference number. Check this submission in IRIS before retrying.',
 				};
 				await invoice.save();
-				return fbrErrorResponse(res, out, 'FBR rejected the invoice');
+				return fbrErrorResponse(res, out, invoice.fbr.lastError);
 			}
 			const itemNos = out.result.itemNumbers || [];
 			invoice.lines = invoice.lines.map((l, i) => ({
@@ -538,7 +569,13 @@ const reconcileFbrInvoice = async (req, res) => {
 		const result = await Invoice.db.transaction(async (session) => {
 			const invoice = await Invoice.findOne({ _id: req.params.id, isActive: true, status: 'Draft' }).session(session);
 			if (!invoice?.issuanceStartedAt) return { http: 409, msg: 'No locked FBR attempt to reconcile' };
-			const attempt = await FbrSubmission.findOne({ invoice: invoice._id, source: 'invoice', mode: 'post' }).sort({ createdAt: -1 }).session(session);
+			const attempt = await FbrSubmission.findOne({
+				invoice: invoice._id, source: 'invoice', mode: 'post', createdAt: { $gte: invoice.issuanceStartedAt },
+			}).sort({ createdAt: -1 }).session(session);
+			if (attempt?.httpStatus == null &&
+				Date.now() - invoice.issuanceStartedAt.getTime() < fbrConfig.timeoutMs() + 10000) {
+				return { http: 409, msg: 'The FBR submission may still be running. Wait for it to finish before reconciling.' };
+			}
 			const environment = invoice.issuanceEnvironment || attempt?.environment;
 			if (!environment || environment !== fbrConfig.env()) return { http: 409, msg: 'Reconcile this attempt in its original FBR environment' };
 			if (attempt?.createdBy && String(attempt.createdBy) === String(req.user.id)) {
@@ -598,7 +635,7 @@ const cancelInvoice = async (req, res) => {
 			if (!invoice) return { http: 404, msg: 'Invoice not found' };
 			if (invoice.status === 'Cancelled') return { http: 409, msg: 'Invoice is already cancelled' };
 			if (invoice.issuanceStartedAt) return { http: 409, msg: 'Reconcile the pending FBR submission before cancelling' };
-			if (invoice.fbr?.irn && invoice.fbr.environment === 'production') {
+			if (invoice.fbr?.irn && invoice.fbr.environment !== 'sandbox') {
 				return { http: 409, msg: 'Use a linked FBR adjustment for an issued tax invoice' };
 			}
 			const wasIssued = invoice.status === 'Issued';
@@ -673,6 +710,7 @@ const getFinanceQueue = async (req, res) => {
 			.sort({ forwardedAt: -1 })
 			.populate({
 				path: 'order',
+				select: 'orderNumber grandTotal currency finalQuote',
 				populate: {
 					path: 'finalQuote',
 					select: 'subject currency',

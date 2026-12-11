@@ -101,6 +101,7 @@ const InvoiceSchema = new Schema(
 			type: Schema.Types.ObjectId,
 			ref: 'Delivery',
 		},
+		replacesInvoice: { type: Schema.Types.ObjectId, ref: 'Invoice' },
 
 		documentDate: {
 			type: Date,
