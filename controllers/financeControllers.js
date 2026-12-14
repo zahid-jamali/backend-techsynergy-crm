@@ -3,7 +3,8 @@ const Delivery = require('../models/Delivery');
 const Order = require('../models/Order');
 const { paidByDocument, invoiceAdjustmentsByDocument } = require('../lib/ledger/allocations');
 const InvoiceAdjustment = require('../models/InvoiceAdjustment');
-const { deliveredOrderLines, remainingDeliveryQuantities } = require('../lib/deliveredOrderLines');
+const { deliveredOrderLines, remainingDeliveryQuantities, keyOf } = require('../lib/deliveredOrderLines');
+const { ProductTaxProfile } = require('../models/ProductTaxProfile');
 const Account = require('../models/Account');
 const { isValidObjectId } = require('mongoose');
 const FbrSubmission = require('../models/FbrSubmission');
@@ -13,6 +14,7 @@ const QRCode = require('qrcode');
 const { sendPdf } = require('../lib/pdf/renderPdf');
 const fbrConfig = require('../lib/fbr/config');
 const fbrClient = require('../lib/fbr/client');
+const { supportsReferenceRate } = require('../lib/fbr/tax');
 const {
 	draftFromOrder,
 	recompute,
@@ -28,6 +30,40 @@ const {
 	invoiceRevenue,
 } = require('../lib/ledger/postingService');
 const { round, quoteTotals, calculateProduct } = require('../lib/quotePricing');
+
+const readLineTax = (tax) => {
+	if (!tax || typeof tax !== 'object' || Array.isArray(tax)) return null;
+	const fields = ['saleType', 'transactionTypeId', 'rate', 'rateId', 'sroScheduleNo', 'sroId', 'sroItemSerialNo'];
+	const values = Object.fromEntries(fields.map((field) => [
+		field, typeof tax[field] === 'string' ? tax[field].trim() : '',
+	]));
+	const id = (value) => /^[1-9]\d*$/.test(value);
+	if (!values.saleType || !supportsReferenceRate(values.rate) || !id(values.transactionTypeId) || !id(values.rateId)) return null;
+	if ((values.sroScheduleNo ? !id(values.sroId) : values.sroId || values.sroItemSerialNo)) return null;
+	return values;
+};
+
+const saveProductTaxProfile = async (req, res) => {
+	const { productName, description, hsCode, uoM, tax } = req.body || {};
+	const settings = readLineTax(tax);
+	if (typeof productName !== 'string' || !productName.trim() || productName.length > 500 ||
+		(description != null && (typeof description !== 'string' || description.length > 1000)) ||
+		typeof hsCode !== 'string' || !/^\d{4}\.\d{4}$/.test(hsCode.trim()) ||
+		typeof uoM !== 'string' || !uoM.trim() || !settings) {
+		return res.status(400).json({ msg: 'Enter a product name, valid HS code and unit, and select its FBR tax settings.' });
+	}
+	try {
+		await ProductTaxProfile.updateOne(
+			{ _id: keyOf({ productName, description }) },
+			{ $set: { hsCode: hsCode.trim(), uoM: uoM.trim(), tax: settings } },
+			{ upsert: true, runValidators: true }
+		);
+		return res.json({ success: true });
+	} catch (error) {
+		console.error('Save product tax profile failed:', error.message);
+		return res.status(500).json({ msg: 'Unable to save product tax settings.' });
+	}
+};
 
 const populateInvoice = (query) =>
 	query
@@ -152,7 +188,9 @@ const createInvoiceFromDelivery = async (req, res) => {
 			}
 			const seq = await getNextSequence('invoice', session);
 			const documentDate = new Date();
-			const draft = draftFromOrder({ ...order.toObject(), products });
+			const profiles = await ProductTaxProfile.find({ _id: { $in: products.map(keyOf) } }).session(session).lean();
+			const productProfiles = new Map(profiles.map(({ _id, hsCode, uoM, tax }) => [_id, { hsCode, uoM, tax }]));
+			const draft = draftFromOrder({ ...order.toObject(), products }, productProfiles);
 			const invoice = new Invoice({
 				invoiceNumber: `INV-${documentDate.getFullYear()}-${String(seq).padStart(5, '0')}`,
 				order: order._id,
@@ -316,6 +354,10 @@ const updateInvoice = async (req, res) => {
 			if (!body.lines.length) {
 				return res.status(400).json({ msg: 'An invoice needs at least one line item' });
 			}
+			const invalidTax = body.lines.findIndex((line) => !line || (line.tax != null && !readLineTax(line.tax)));
+			if (invalidTax !== -1) {
+				return res.status(400).json({ msg: `Line ${invalidTax + 1}: choose complete FBR tax settings or use invoice defaults.` });
+			}
 			invoice.lines = body.lines.map((l) =>
 				EDITABLE_LINE_FIELDS.reduce((o, k) => {
 					if (l[k] === undefined) return o;
@@ -323,7 +365,7 @@ const updateInvoice = async (req, res) => {
 						? String(l[k]).trim()
 						: Math.max(0, Number(l[k]) || 0);
 					return o;
-				}, {})
+				}, l.tax ? { tax: readLineTax(l.tax) } : {})
 			);
 			if (invoice.lines.some((l) => !l.productName)) {
 				return res.status(400).json({ msg: 'Every line needs a product name' });
@@ -1145,5 +1187,6 @@ module.exports = {
 	runFbrScenario,
 	getFbrSubmissions,
 	getFbrReference,
+	saveProductTaxProfile,
 	checkBuyerRegistration,
 };

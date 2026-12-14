@@ -29,6 +29,7 @@ router.get('/fbr/scenarios', guard, controller.getFbrScenarios);
 router.post('/fbr/scenarios/:id/run', guard, controller.runFbrScenario);
 router.get('/fbr/submissions', guard, controller.getFbrSubmissions);
 router.get('/fbr/reference/:name', guard, controller.getFbrReference);
+router.put('/fbr/product-tax', guard, controller.saveProductTaxProfile);
 router.get('/fbr/buyer-registration', guard, controller.checkBuyerRegistration);
 
 module.exports = router;

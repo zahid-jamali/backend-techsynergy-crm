@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { lineTaxSchema } = require('./ProductTaxProfile');
 const { Schema } = mongoose;
 
 const LineSchema = new Schema(
@@ -7,6 +8,7 @@ const LineSchema = new Schema(
 		description: { type: String, trim: true },
 		hsCode: { type: String, trim: true, default: '' },
 		uoM: { type: String, trim: true, default: 'Numbers, pieces, units' },
+		tax: { type: lineTaxSchema, default: undefined },
 		quantity: { type: Number, min: 0, default: 1 },
 		unitPrice: { type: Number, min: 0, default: 0 },
 		discount: { type: Number, min: 0, default: 0 },
